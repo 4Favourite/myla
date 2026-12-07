@@ -29,7 +29,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9a'
+const WEB_VERSION = '9c'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -95,14 +95,14 @@ function formatDevice(iso: string): string {
   }).format(new Date(iso))
 }
 
-type Tab = 'today' | 'chat' | 'email' | 'reminders' | 'memory' | 'more'
+type Tab = 'today' | 'chat' | 'email' | 'reminders' | 'more'
+type MoreTab = 'memory' | 'phone' | 'settings' | 'activity'
 
 const TABS: { id: Tab; label: string }[] = [
-  { id: 'today', label: 'Today' },
-  { id: 'chat', label: 'Chat' },
-  { id: 'email', label: 'Email' },
-  { id: 'reminders', label: 'Reminders' },
-  { id: 'memory', label: 'Memory' },
+  { id: 'today', label: 'Home' },
+  { id: 'chat', label: 'Myla' },
+  { id: 'email', label: 'Mail' },
+  { id: 'reminders', label: 'Remind' },
   { id: 'more', label: 'More' },
 ]
 
@@ -149,14 +149,6 @@ function TabIcon({ tab }: { tab: Tab }) {
       </svg>
     )
   }
-  if (tab === 'memory') {
-    return (
-      <svg {...common}>
-        <path d="M4 4h12a4 4 0 0 1 4 4v12H8a4 4 0 0 1-4-4z" />
-        <path d="M4 16a4 4 0 0 1 4-4h12" />
-      </svg>
-    )
-  }
   return (
     <svg {...common}>
       <line x1="4" y1="7" x2="20" y2="7" />
@@ -174,6 +166,43 @@ type Task = {
   status: 'open' | 'done' | 'cancelled'
   created_at: string
   completed_at: string | null
+}
+
+const MORE_TABS: { id: MoreTab; label: string }[] = [
+  { id: 'memory', label: 'Memory' },
+  { id: 'phone', label: 'Phone' },
+  { id: 'settings', label: 'Settings' },
+  { id: 'activity', label: 'Activity' },
+]
+
+// Whether this device currently has a connection.
+function useOnline(): boolean {
+  const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine))
+  useEffect(() => {
+    const on = () => setOnline(true)
+    const off = () => setOnline(false)
+    window.addEventListener('online', on)
+    window.addEventListener('offline', off)
+    return () => {
+      window.removeEventListener('online', on)
+      window.removeEventListener('offline', off)
+    }
+  }, [])
+  return online
+}
+
+// The time in your Settings timezone, updated as it passes.
+function Clock() {
+  const [now, setNow] = useState(() => new Date())
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 15000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return (
+    <p className="hud-clock">
+      {now.toLocaleTimeString([], { ...tzOpt(), hour: 'numeric', minute: '2-digit', hour12: true })}
+    </p>
+  )
 }
 
 function greeting(): string {
@@ -300,6 +329,8 @@ function Dashboard({ email }: { email: string }) {
   const [saving, setSaving] = useState(false)
   const [activityVersion, setActivityVersion] = useState(0)
   const [tab, setTab] = useState<Tab>('today')
+  const [moreTab, setMoreTab] = useState<MoreTab>('memory')
+  const online = useOnline()
   const [displayName, setDisplayName] = useState('')
   const [zoneTick, setZoneTick] = useState(0)
 
@@ -452,26 +483,33 @@ function Dashboard({ email }: { email: string }) {
 
   return (
     <main className="shell">
-      <header className="hero">
-        <div>
-          <p className="hero-date">{todayLabel}</p>
-          <h1>
-            {greeting()}
-            {displayName ? `, ${displayName}` : ''}
-          </h1>
-          {deviceZone !== activeZone() && (
-            <p className="hero-note">
-              Times follow your Settings timezone ({activeZone()}). This device is set to {deviceZone}.
-            </p>
-          )}
+      <header className="hud-top">
+        <div className="hud-brand">
+          <MylaMark size={34} />
+          <span className="hud-word">MYLA</span>
         </div>
-        <div className="head-actions">
-          <span className="muted small">{email}</span>
-          <button className="btn ghost small" onClick={() => void supabase.auth.signOut()}>
-            Sign out
-          </button>
-        </div>
+        <span className={online ? 'hud-link on' : 'hud-link'}>
+          <i className="dot" /> {online ? 'Online' : 'Offline'}
+        </span>
+        <button className="btn ghost small" onClick={() => void supabase.auth.signOut()}>
+          Sign out
+        </button>
       </header>
+
+      <section className="hud-hero">
+        <p className="hud-greet">
+          {greeting()}
+          {displayName ? `, ${displayName}` : ''}
+        </p>
+        <Clock />
+        <p className="hud-date">{todayLabel}</p>
+        {deviceZone !== activeZone() && (
+          <p className="hero-note">
+            Times follow your Settings timezone ({activeZone()}). This device is set to {deviceZone}.
+          </p>
+        )}
+        <p className="hud-who">{email}</p>
+      </section>
 
       {error && (
         <p className="error" role="alert">
@@ -558,24 +596,50 @@ function Dashboard({ email }: { email: string }) {
       </div>
 
       <div hidden={tab !== 'reminders'}>
-        {isNative && (
-          <PhoneSetup version={activityVersion} onChange={() => setActivityVersion((v) => v + 1)} />
-        )}
         <Reminders version={activityVersion} />
       </div>
 
-      <div hidden={tab !== 'memory'}>
-        <Memory version={activityVersion} />
-      </div>
-
       <div hidden={tab !== 'more'}>
-        <Settings
-          onSaved={() => {
-            void loadName()
-            setActivityVersion((v) => v + 1)
-          }}
-        />
-        <Activity version={activityVersion} />
+        <div className="subnav" role="tablist" aria-label="More">
+          {MORE_TABS.map((t) => (
+            <button
+              key={t.id}
+              role="tab"
+              aria-selected={t.id === moreTab}
+              className={t.id === moreTab ? 'subtab current' : 'subtab'}
+              onClick={() => setMoreTab(t.id)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <div hidden={moreTab !== 'memory'}>
+          <Memory version={activityVersion} />
+        </div>
+        <div hidden={moreTab !== 'phone'}>
+          {isNative ? (
+            <PhoneSetup version={activityVersion} onChange={() => setActivityVersion((v) => v + 1)} />
+          ) : (
+            <section className="section">
+              <h2>This phone</h2>
+              <p className="muted">
+                Alerts, the morning summary and phone actions are set up in the Myla Android app. Open the app on your
+                phone to see them here.
+              </p>
+            </section>
+          )}
+        </div>
+        <div hidden={moreTab !== 'settings'}>
+          <Settings
+            onSaved={() => {
+              void loadName()
+              setActivityVersion((v) => v + 1)
+            }}
+          />
+        </div>
+        <div hidden={moreTab !== 'activity'}>
+          <Activity version={activityVersion} />
+        </div>
       </div>
 
       <button
@@ -663,76 +727,65 @@ type Confirmation = {
   description: string
 }
 
-// Myla's mark: a glossy gradient orb with a small sound wave inside.
+// Myla's emblem: concentric rings around a bright core, like an instrument dial.
 function MylaMark({ size = 32 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true">
       <defs>
-        <linearGradient id="mm-g" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#6366f1" />
-          <stop offset="0.55" stopColor="#a855f7" />
-          <stop offset="1" stopColor="#ec4899" />
-        </linearGradient>
-        <radialGradient id="mm-h" cx="0.3" cy="0.2" r="0.7">
-          <stop offset="0" stopColor="#ffffff" stopOpacity="0.55" />
-          <stop offset="1" stopColor="#ffffff" stopOpacity="0" />
+        <radialGradient id="mm-core" cx="0.5" cy="0.5" r="0.5">
+          <stop offset="0" stopColor="#ffffff" />
+          <stop offset="0.45" stopColor="#a5f3fc" />
+          <stop offset="1" stopColor="#22d3ee" />
         </radialGradient>
       </defs>
-      <circle cx="32" cy="32" r="30" fill="url(#mm-g)" />
-      <circle cx="32" cy="32" r="30" fill="url(#mm-h)" />
-      <g stroke="#ffffff" strokeWidth="5" strokeLinecap="round">
-        <line x1="17" y1="38" x2="17" y2="26" />
-        <line x1="25" y1="44" x2="25" y2="20" />
-        <line x1="32" y1="48" x2="32" y2="16" />
-        <line x1="39" y1="44" x2="39" y2="20" />
-        <line x1="47" y1="38" x2="47" y2="26" />
+      <circle cx="32" cy="32" r="30" fill="#050b16" />
+      <circle cx="32" cy="32" r="29" fill="none" stroke="#22d3ee" strokeWidth="1.6" opacity="0.9" />
+      <circle cx="32" cy="32" r="22" fill="none" stroke="#38bdf8" strokeWidth="1.6" strokeDasharray="5 4" opacity="0.8" />
+      <circle cx="32" cy="32" r="14" fill="none" stroke="#22d3ee" strokeWidth="1.2" opacity="0.5" />
+      <circle cx="32" cy="32" r="8" fill="url(#mm-core)" />
+      <g stroke="#67e8f9" strokeWidth="1.8" strokeLinecap="round">
+        <line x1="32" y1="1" x2="32" y2="6" />
+        <line x1="32" y1="58" x2="32" y2="63" />
+        <line x1="1" y1="32" x2="6" y2="32" />
+        <line x1="58" y1="32" x2="63" y2="32" />
       </g>
     </svg>
   )
 }
 
-// The big animated orb on the voice screen. Its look changes with what Myla is doing.
+// The large animated dial on the voice screen. It changes with what Myla is doing.
 function OrbStage({ phase }: { phase: string }) {
-  const bars = Array.from({ length: 40 }, (_, i) => i)
+  const bars = Array.from({ length: 48 }, (_, i) => i)
   return (
     <svg className={`orbstage phase-${phase}`} viewBox="0 0 300 300" aria-hidden="true">
       <defs>
-        <linearGradient id="os-g" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#6366f1" />
-          <stop offset="0.55" stopColor="#a855f7" />
-          <stop offset="1" stopColor="#ec4899" />
-        </linearGradient>
-        <radialGradient id="os-h" cx="0.3" cy="0.2" r="0.7">
-          <stop offset="0" stopColor="#ffffff" stopOpacity="0.55" />
-          <stop offset="1" stopColor="#ffffff" stopOpacity="0" />
-        </radialGradient>
         <radialGradient id="os-glow" cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0" stopColor="#a78bfa" stopOpacity="0.55" />
-          <stop offset="1" stopColor="#a78bfa" stopOpacity="0" />
+          <stop offset="0" stopColor="#22d3ee" stopOpacity="0.5" />
+          <stop offset="1" stopColor="#22d3ee" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id="os-core" cx="0.5" cy="0.5" r="0.5">
+          <stop offset="0" stopColor="#ffffff" />
+          <stop offset="0.4" stopColor="#a5f3fc" />
+          <stop offset="1" stopColor="#0891b2" />
         </radialGradient>
       </defs>
-      <circle className="glow" cx="150" cy="150" r="140" fill="url(#os-glow)" />
-      <circle className="ring r1" cx="150" cy="150" r="84" />
-      <circle className="ring r2" cx="150" cy="150" r="84" />
-      <circle className="ring r3" cx="150" cy="150" r="84" />
+      <circle className="glow" cx="150" cy="150" r="146" fill="url(#os-glow)" />
+      <circle className="ring r1" cx="150" cy="150" r="96" />
+      <circle className="ring r2" cx="150" cy="150" r="96" />
+      <circle className="ring r3" cx="150" cy="150" r="96" />
+      <circle className="frame" cx="150" cy="150" r="140" />
+      <circle className="ticks" cx="150" cy="150" r="130" />
+      <circle className="arc a1" cx="150" cy="150" r="118" />
+      <circle className="arc a2" cx="150" cy="150" r="82" />
       <g className="bars">
         {bars.map((i) => (
-          <g key={i} transform={`rotate(${i * 9} 150 150)`}>
-            <line className="rb" style={{ animationDelay: `${(i % 8) * -110}ms` }} x1="150" y1="30" x2="150" y2="52" />
+          <g key={i} transform={`rotate(${i * 7.5} 150 150)`}>
+            <line className="rb" style={{ animationDelay: `${(i % 9) * -100}ms` }} x1="150" y1="40" x2="150" y2="56" />
           </g>
         ))}
       </g>
-      <g transform="translate(86 86) scale(2.1)">
-        <circle cx="32" cy="32" r="30" fill="url(#os-g)" />
-        <circle cx="32" cy="32" r="30" fill="url(#os-h)" />
-        <g stroke="#ffffff" strokeWidth="5" strokeLinecap="round">
-          <line x1="17" y1="38" x2="17" y2="26" />
-          <line x1="25" y1="44" x2="25" y2="20" />
-          <line x1="32" y1="48" x2="32" y2="16" />
-          <line x1="39" y1="44" x2="39" y2="20" />
-          <line x1="47" y1="38" x2="47" y2="26" />
-        </g>
-      </g>
+      <circle className="inner" cx="150" cy="150" r="64" />
+      <circle className="core" cx="150" cy="150" r="40" fill="url(#os-core)" />
     </svg>
   )
 }
@@ -798,6 +851,16 @@ function preferredVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | 
     pool.find((v) => /female|zira|samantha|aria|jenny|libby|sonia|hazel|susan|karen|moira|tessa|fiona|victoria/i.test(v.name)) ??
     pool[0]
   )
+}
+
+// What is safe to read aloud: no hidden quick replies, no leftover "suggestions" text, no markdown symbols.
+function cleanForSpeech(text: string): string {
+  return text
+    .replace(/\[\[[^\]]*\]\]/g, ' ')
+    .replace(/\n+[*_\s]*suggestions?[*_]*\s*[:\-–][\s\S]*$/i, '')
+    .replace(/[*_#`>~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 function readSetting(key: string): string | null {
@@ -1086,8 +1149,10 @@ function Chat({ onActivity }: { onActivity: () => void }) {
     }
   }
 
-  function speak(text: string) {
+  function speak(rawText: string) {
     if (!speechSupported || (!speakReplies && !voiceActiveRef.current)) return
+    const text = cleanForSpeech(rawText)
+    if (!text) return
     if (isNative) {
       void speakNative(text)
       return
@@ -1327,6 +1392,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
   }
 
   function openVoiceMode() {
+    if (voiceActiveRef.current) return // already open
     if (!voiceSupported) {
       setError('Voice is not available here.')
       return
@@ -1387,6 +1453,25 @@ function Chat({ onActivity }: { onActivity: () => void }) {
     toggleRef.current = toggleListening
     openVoiceRef.current = openVoiceMode
   })
+
+  // If you leave Myla (for example she opened another app), stop listening and talking.
+  const hideVoiceRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    hideVoiceRef.current = () => {
+      if (voiceActiveRef.current) {
+        pauseVoice()
+        cancelListening()
+        stopSpeaking()
+      }
+    }
+  })
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') hideVoiceRef.current()
+    }
+    document.addEventListener('visibilitychange', onHide)
+    return () => document.removeEventListener('visibilitychange', onHide)
+  }, [])
 
   // The loop: when nothing is happening, listen again.
   useEffect(() => {
@@ -1504,9 +1589,11 @@ function Chat({ onActivity }: { onActivity: () => void }) {
   async function performDeviceRequests(requests: DeviceRequest[], messageId: string) {
     const musicPackage = readSetting('myla.musicApp') ?? ''
     const phoneActions: ChatAction[] = []
+    const failures: string[] = []
     for (const request of requests) {
       const outcome = await runDeviceAction(request.action, request.args, musicPackage)
       phoneActions.push({ label: 'On your phone', status: outcome.ok ? 'succeeded' : 'failed', summary: outcome.detail })
+      if (!outcome.ok) failures.push(outcome.detail)
       await supabase.functions.invoke('chat', {
         body: {
           action: 'device_result',
@@ -1517,9 +1604,16 @@ function Chat({ onActivity }: { onActivity: () => void }) {
         },
       })
     }
-    setMessages((current) =>
-      current.map((m) => (m.id === messageId ? { ...m, actions: [...(m.actions ?? []), ...phoneActions] } : m)),
-    )
+    const correction = failures.length > 0 ? `That didn't work. ${failures.join(' ')}` : ''
+    setMessages((current) => {
+      const updated = current.map((m) =>
+        m.id === messageId ? { ...m, actions: [...(m.actions ?? []), ...phoneActions] } : m,
+      )
+      return correction
+        ? [...updated, { id: `fix-${Date.now()}`, role: 'assistant' as const, content: correction }]
+        : updated
+    })
+    if (correction) speak(correction)
     onActivity()
   }
 
@@ -2526,6 +2620,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
   const [lockAllowed, setLockAllowed] = useState(false)
   const [apps, setApps] = useState<DeviceApp[]>([])
   const [musicPackage, setMusicPackage] = useState(() => readSetting('myla.musicApp') ?? '')
+  const [blockedApps, setBlockedApps] = useState(() => readSetting('myla.blockedApps') ?? '')
 
   // Phone actions: is the phone plugin there, may Myla lock the screen, which apps exist.
   const loadActions = useCallback(async () => {
@@ -2581,6 +2676,20 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
       if (stop) stop()
     }
   }, [])
+
+  // Opens Android's screen for allowing Myla to lock the screen, and says honestly if it could not.
+  async function allowLocking() {
+    setBusy(true)
+    setNotice(null)
+    setError(null)
+    try {
+      const result = await deviceRequestAdmin()
+      if (result.opened) setNotice(result.detail)
+      else setError(result.detail)
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function act(action: () => Promise<void>, done: string) {
     setBusy(true)
@@ -2667,41 +2776,58 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
             Phone actions (open apps, play music, lock the screen):{' '}
             {actionsReady === null ? 'checking' : actionsReady ? 'available' : 'not available in this version of the app'}
           </span>
-          {actionsReady && (
-            <>
-              <span>Locking the screen: {lockAllowed ? 'allowed' : 'not allowed yet'}</span>
-              <label className="inline">
-                Music app
-                <select
-                  value={musicPackage}
-                  onChange={(e) => {
-                    setMusicPackage(e.target.value)
-                    writeSetting('myla.musicApp', e.target.value)
-                  }}
-                >
-                  <option value="">Let the phone choose</option>
-                  {apps.map((a) => (
-                    <option key={a.packageName} value={a.packageName}>
-                      {a.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </>
-          )}
+          {actionsReady && <span>Locking the screen: {lockAllowed ? 'allowed' : 'not allowed yet'}</span>}
         </div>
         {actionsReady && !lockAllowed && (
-          <div className="quick">
-            <button
-              className="btn small"
-              disabled={busy}
-              onClick={() =>
-                void act(deviceRequestAdmin, 'Allow Myla in the screen that opened, then come back here.')
-              }
-            >
-              Allow locking
-            </button>
-          </div>
+          <>
+            <div className="quick">
+              <button className="btn small" disabled={busy} onClick={() => void allowLocking()}>
+                Allow locking
+              </button>
+            </div>
+            <p className="muted small">
+              If no screen opens: open your phone Settings, search for “Device admin apps”, choose Myla and tap Activate.
+            </p>
+          </>
+        )}
+        {actionsReady && (
+          <details className="advanced">
+            <summary className="small">Optional phone settings</summary>
+            <label className="inline">
+              Music app
+              <select
+                value={musicPackage}
+                onChange={(e) => {
+                  setMusicPackage(e.target.value)
+                  writeSetting('myla.musicApp', e.target.value)
+                }}
+              >
+                <option value="">Choose automatically</option>
+                {apps.map((a) => (
+                  <option key={a.packageName} value={a.packageName}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="muted small">
+              Opening an app and playing a song are different requests: to play a song, Myla must send it to a music
+              app. She picks Spotify, YouTube Music, Boomplay or Audiomack automatically, or the app you name when you
+              ask. Choose one here only if you want to force it.
+            </p>
+            <label className="field">
+              <span>Apps Myla must never open (separate with commas)</span>
+              <input
+                value={blockedApps}
+                placeholder="For example: instagram, tiktok"
+                onChange={(e) => {
+                  setBlockedApps(e.target.value)
+                  writeSetting('myla.blockedApps', e.target.value)
+                }}
+              />
+            </label>
+            <p className="muted small">Banking, payment and other financial apps are always blocked.</p>
+          </details>
         )}
         <p className="muted small">
           On Xiaomi and Redmi phones, allow autostart for Myla and set its battery option to No

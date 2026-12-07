@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -25,8 +26,34 @@ import java.util.Set;
 
 // Myla's phone actions: open an app, ask a music app to play something, lock the screen.
 // Every method answers honestly with what really happened.
+// Banking, payment and other financial apps are never opened (see BLOCKED_* below).
 @CapacitorPlugin(name = "MylaDevice")
 public class MylaDevicePlugin extends Plugin {
+
+  // Apps whose name or package contains any of these are never opened.
+  private static final String[] BLOCKED_WORDS = {
+    "bank", "banking", "wallet", "finance", "financial", "fintech", "money", "loan", "credit",
+    "invest", "trading", "crypto", "forex", "paypal", "paystack", "flutterwave", "opay",
+    "palmpay", "kuda", "moniepoint", "piggyvest", "cowrywise", "chipper", "venmo", "revolut",
+    "binance", "coinbase", "mpesa", "m-pesa", "gtbank", "gtco", "zenith", "stanbic", "ecobank",
+    "fcmb", "wema", "sterling", "fidelity", "polaris", "keystone", "paytm", "phonepe",
+    "googlepay", "gpay", "cashapp", "spay", "samsungpay"
+  };
+
+  // Short words that only count when they are a whole word in the app's name.
+  private static final String[] BLOCKED_WHOLE_WORDS = { "pay", "cash", "uba", "gtb", "wise" };
+
+  // Music apps tried, in order, when the user has not chosen one.
+  private static final String[] MUSIC_PACKAGES = {
+    "com.spotify.music",
+    "com.google.android.apps.youtube.music",
+    "com.afmobi.boomplayer",
+    "com.audiomack",
+    "com.apple.android.music",
+    "deezer.android.app",
+    "com.amazon.mp3",
+    "com.soundcloud.android"
+  };
 
   private static class AppEntry {
     final String label;
@@ -36,6 +63,33 @@ public class MylaDevicePlugin extends Plugin {
       this.label = label;
       this.packageName = packageName;
     }
+  }
+
+  private List<String> readList(PluginCall call, String key) {
+    List<String> out = new ArrayList<>();
+    JSArray array = call.getArray(key);
+    if (array != null) {
+      for (int i = 0; i < array.length(); i++) {
+        String value = array.optString(i, "").trim().toLowerCase(Locale.ROOT);
+        if (value.length() >= 2) out.add(value);
+      }
+    }
+    return out;
+  }
+
+  private boolean textIsBlocked(String text, List<String> extra) {
+    String t = text.toLowerCase(Locale.ROOT);
+    for (String word : BLOCKED_WORDS) if (t.contains(word)) return true;
+    String[] parts = t.split("[^a-z0-9]+");
+    for (String part : parts) {
+      for (String whole : BLOCKED_WHOLE_WORDS) if (part.equals(whole)) return true;
+    }
+    for (String word : extra) if (t.contains(word)) return true;
+    return false;
+  }
+
+  private boolean appIsBlocked(AppEntry app, List<String> extra) {
+    return textIsBlocked(app.label, extra) || textIsBlocked(app.packageName, extra);
   }
 
   private List<AppEntry> launchableApps() {
@@ -76,10 +130,20 @@ public class MylaDevicePlugin extends Plugin {
     return null;
   }
 
+  private String detectMusicPackage() {
+    PackageManager pm = getContext().getPackageManager();
+    for (String pkg : MUSIC_PACKAGES) {
+      if (pm.getLaunchIntentForPackage(pkg) != null) return pkg;
+    }
+    return "";
+  }
+
   @PluginMethod
   public void listApps(PluginCall call) {
+    List<String> extra = readList(call, "blocked");
     JSArray list = new JSArray();
     for (AppEntry app : launchableApps()) {
+      if (appIsBlocked(app, extra)) continue; // blocked apps are not even offered
       JSObject entry = new JSObject();
       entry.put("name", app.label);
       entry.put("packageName", app.packageName);
@@ -93,11 +157,26 @@ public class MylaDevicePlugin extends Plugin {
   @PluginMethod
   public void openApp(PluginCall call) {
     String name = call.getString("name", "");
+    List<String> extra = readList(call, "blocked");
     JSObject result = new JSObject();
+    if (textIsBlocked(name, extra)) {
+      result.put("opened", false);
+      result.put("blocked", true);
+      result.put("reason", "I don't open banking or financial apps.");
+      call.resolve(result);
+      return;
+    }
     AppEntry app = findApp(name);
     if (app == null) {
       result.put("opened", false);
       result.put("reason", "No app named \"" + name + "\" was found on this phone.");
+      call.resolve(result);
+      return;
+    }
+    if (appIsBlocked(app, extra)) {
+      result.put("opened", false);
+      result.put("blocked", true);
+      result.put("reason", "I don't open banking or financial apps.");
       call.resolve(result);
       return;
     }
@@ -125,12 +204,33 @@ public class MylaDevicePlugin extends Plugin {
   public void playMusic(PluginCall call) {
     String query = call.getString("query", "");
     String pkg = call.getString("packageName", "");
+    String appName = call.getString("appName", "");
+    List<String> extra = readList(call, "blocked");
     JSObject result = new JSObject();
     if (query.trim().isEmpty()) {
       result.put("started", false);
       result.put("reason", "There was nothing to play.");
       call.resolve(result);
       return;
+    }
+    String label = "";
+    if (!appName.trim().isEmpty()) {
+      AppEntry named = findApp(appName);
+      if (named != null) {
+        if (appIsBlocked(named, extra)) {
+          result.put("started", false);
+          result.put("reason", "I don't open banking or financial apps.");
+          call.resolve(result);
+          return;
+        }
+        pkg = named.packageName;
+        label = named.label;
+      }
+    }
+    if (pkg.isEmpty()) pkg = detectMusicPackage();
+    if (!pkg.isEmpty() && label.isEmpty()) {
+      AppEntry chosen = findApp(pkg);
+      if (chosen != null) label = chosen.label;
     }
     Intent intent = new Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH);
     intent.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*");
@@ -140,10 +240,7 @@ public class MylaDevicePlugin extends Plugin {
     try {
       getContext().startActivity(intent);
       result.put("started", true);
-      if (!pkg.isEmpty()) {
-        AppEntry chosen = findApp(pkg);
-        if (chosen != null) result.put("label", chosen.label);
-      }
+      if (!label.isEmpty()) result.put("label", label);
     } catch (ActivityNotFoundException e) {
       Intent launch = pkg.isEmpty() ? null : getContext().getPackageManager().getLaunchIntentForPackage(pkg);
       if (launch != null) {
@@ -152,13 +249,14 @@ public class MylaDevicePlugin extends Plugin {
           getContext().startActivity(launch);
           result.put("started", false);
           result.put("opened_app_only", true);
+          if (!label.isEmpty()) result.put("label", label);
         } catch (Exception inner) {
           result.put("started", false);
           result.put("reason", "The music app would not open: " + inner.getMessage());
         }
       } else {
         result.put("started", false);
-        result.put("reason", "No music app on this phone accepted a play request. Choose your music app in the This phone panel.");
+        result.put("reason", "I could not find a music app that accepts play requests on this phone.");
       }
     } catch (Exception e) {
       result.put("started", false);
@@ -179,18 +277,53 @@ public class MylaDevicePlugin extends Plugin {
     call.resolve(result);
   }
 
+  // Opens Android's own screen where the user allows Myla to lock the screen.
   @PluginMethod
   public void requestAdmin(PluginCall call) {
     Intent intent = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
     intent.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent());
-    intent.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "This lets Myla lock your screen when you ask. It cannot do anything else.");
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    intent.putExtra(
+      DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+      "This lets Myla lock your screen when you ask. It cannot do anything else."
+    );
     JSObject result = new JSObject();
     try {
-      getContext().startActivity(intent);
+      if (getActivity() != null) {
+        getActivity().startActivity(intent);
+      } else {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(intent);
+      }
       result.put("requested", true);
     } catch (Exception e) {
       result.put("requested", false);
+      result.put("reason", "Android would not open the screen: " + e.getMessage());
+    }
+    call.resolve(result);
+  }
+
+  // Fallback: open the phone's own list of device administrator apps (or security settings).
+  @PluginMethod
+  public void openAdminSettings(PluginCall call) {
+    JSObject result = new JSObject();
+    Intent list = new Intent();
+    list.setComponent(new ComponentName("com.android.settings", "com.android.settings.DeviceAdminSettings"));
+    list.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    try {
+      getContext().startActivity(list);
+      result.put("opened", true);
+      call.resolve(result);
+      return;
+    } catch (Exception ignored) {
+      // fall through to the general security settings
+    }
+    try {
+      Intent security = new Intent(Settings.ACTION_SECURITY_SETTINGS);
+      security.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(security);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
     }
     call.resolve(result);
   }
@@ -201,7 +334,7 @@ public class MylaDevicePlugin extends Plugin {
     JSObject result = new JSObject();
     if (dpm == null || !dpm.isAdminActive(adminComponent())) {
       result.put("locked", false);
-      result.put("reason", "Myla is not allowed to lock the screen yet. Tap Allow locking in the This phone panel.");
+      result.put("reason", "Myla is not allowed to lock the screen yet. Turn on Allow locking in More, Phone.");
       call.resolve(result);
       return;
     }

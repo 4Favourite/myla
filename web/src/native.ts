@@ -471,9 +471,15 @@ export async function nativeStopSpeaking(): Promise<void> {
 export type DeviceApp = { name: string; packageName: string }
 
 interface MylaDevicePlugin {
-  listApps(): Promise<{ apps: DeviceApp[] }>
-  openApp(options: { name: string }): Promise<{ opened: boolean; label?: string; packageName?: string; reason?: string }>
-  playMusic(options: { query: string; packageName?: string }): Promise<{
+  listApps(options: { blocked: string[] }): Promise<{ apps: DeviceApp[] }>
+  openApp(options: { name: string; blocked: string[] }): Promise<{
+    opened: boolean
+    blocked?: boolean
+    label?: string
+    packageName?: string
+    reason?: string
+  }>
+  playMusic(options: { query: string; packageName?: string; appName?: string; blocked: string[] }): Promise<{
     started: boolean
     opened_app_only?: boolean
     label?: string
@@ -481,10 +487,24 @@ interface MylaDevicePlugin {
   }>
   lockScreen(): Promise<{ locked: boolean; reason?: string }>
   adminStatus(): Promise<{ active: boolean }>
-  requestAdmin(): Promise<{ requested: boolean }>
+  requestAdmin(): Promise<{ requested: boolean; reason?: string }>
+  openAdminSettings(): Promise<{ opened: boolean }>
 }
 
 const MylaDevice = registerPlugin<MylaDevicePlugin>('MylaDevice')
+
+// Apps you never want Myla to open, as a comma-separated list kept on this phone.
+// (Banking and financial apps are always blocked, by Myla's own built-in list, as well.)
+export function getBlockedApps(): string[] {
+  try {
+    return (localStorage.getItem('myla.blockedApps') ?? '')
+      .split(',')
+      .map((w) => w.trim().toLowerCase())
+      .filter((w) => w.length >= 2)
+  } catch {
+    return []
+  }
+}
 
 // False in a browser, and in an older build of the app that lacks the plugin.
 export async function deviceAvailable(): Promise<boolean> {
@@ -499,7 +519,7 @@ export async function deviceAvailable(): Promise<boolean> {
 
 export async function deviceApps(): Promise<DeviceApp[]> {
   try {
-    return (await MylaDevice.listApps()).apps
+    return (await MylaDevice.listApps({ blocked: getBlockedApps() })).apps
   } catch {
     return []
   }
@@ -513,8 +533,24 @@ export async function deviceAdminActive(): Promise<boolean> {
   }
 }
 
-export async function deviceRequestAdmin(): Promise<void> {
-  await MylaDevice.requestAdmin()
+// Opens Android's screen for allowing Myla to lock the screen. Says honestly if it could not.
+export async function deviceRequestAdmin(): Promise<{ opened: boolean; detail: string }> {
+  try {
+    const result = await MylaDevice.requestAdmin()
+    if (result.requested) {
+      return { opened: true, detail: 'Allow Myla on the screen that opened, then come back here.' }
+    }
+    const fallback = await MylaDevice.openAdminSettings()
+    return fallback.opened
+      ? {
+          opened: true,
+          detail:
+            'The direct screen would not open, so I opened your phone settings. Find Device admin apps (search for it), choose Myla and activate it.',
+        }
+      : { opened: false, detail: result.reason ?? 'Android would not open the screen.' }
+  } catch (caught) {
+    return { opened: false, detail: caught instanceof Error ? caught.message : 'Android would not open the screen.' }
+  }
 }
 
 // Carries out one request from Myla and reports the real outcome.
@@ -523,16 +559,23 @@ export async function runDeviceAction(
   args: Record<string, unknown>,
   musicPackage: string,
 ): Promise<{ ok: boolean; detail: string }> {
+  const blocked = getBlockedApps()
   try {
     if (action === 'open_app') {
-      const result = await MylaDevice.openApp({ name: String(args.name ?? '') })
+      const result = await MylaDevice.openApp({ name: String(args.name ?? ''), blocked })
       return result.opened
         ? { ok: true, detail: `Opened ${result.label ?? 'the app'}.` }
         : { ok: false, detail: result.reason ?? 'Could not open that app.' }
     }
     if (action === 'play_music') {
       const query = String(args.query ?? '').trim()
-      const result = await MylaDevice.playMusic({ query, packageName: musicPackage || undefined })
+      const appName = String(args.app ?? '').trim()
+      const result = await MylaDevice.playMusic({
+        query,
+        appName: appName || undefined,
+        packageName: musicPackage || undefined,
+        blocked,
+      })
       if (result.started) {
         return {
           ok: true,
@@ -540,7 +583,7 @@ export async function runDeviceAction(
         }
       }
       if (result.opened_app_only) {
-        return { ok: false, detail: `Opened the music app, but it would not start "${query}" by itself. Search for it there.` }
+        return { ok: false, detail: `Opened ${result.label ?? 'the music app'}, but it would not start "${query}" by itself. Search for it there.` }
       }
       return { ok: false, detail: result.reason ?? 'Could not start the music.' }
     }
