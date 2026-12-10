@@ -1290,3 +1290,14 @@ a.btn {
     max-width: 760px;
   }
 }
+
+.sources {
+  margin-top: 6px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.sources a {
+  color: var(--accent);
+}

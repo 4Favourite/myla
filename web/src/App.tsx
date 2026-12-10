@@ -29,7 +29,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9c'
+const WEB_VERSION = '9d'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -891,6 +891,7 @@ type ChatMessage = {
   content: string
   actions?: ChatAction[]
   confirmations?: Confirmation[]
+  sources?: { title: string; url: string }[]
 }
 
 function actionMark(status: string): string {
@@ -938,6 +939,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
   const [error, setError] = useState<string | null>(null)
   const [functionVersion, setFunctionVersion] = useState<string | null>(null)
   const [answeredBy, setAnsweredBy] = useState<string | null>(null)
+  const [timings, setTimings] = useState<{ prep_ms: number; ai_ms: number; total_ms: number } | null>(null)
   const [chats, setChats] = useState<ChatSummary[]>([])
   const [showChats, setShowChats] = useState(false)
   const [voiceActive, setVoiceActive] = useState(false)
@@ -976,9 +978,9 @@ function Chat({ onActivity }: { onActivity: () => void }) {
   const [heard, setHeard] = useState('')
   const [speaking, setSpeaking] = useState(false)
   const [pauseMs, setPauseMs] = useState(() => {
-    const stored = readSetting('myla.pause')
-    const value = stored === null ? 3000 : Number(stored)
-    return [0, 2000, 3000, 5000].includes(value) ? value : 3000
+    const stored = readSetting('myla.pauseV2')
+    const value = stored === null ? 1500 : Number(stored)
+    return [0, 1000, 1500, 2000, 3000, 5000].includes(value) ? value : 1500
   })
   const [speakReplies, setSpeakReplies] = useState(() => readSetting('myla.speak') === '1')
   const [voiceName, setVoiceName] = useState(() => readSetting('myla.voice') ?? '')
@@ -1543,6 +1545,8 @@ function Chat({ onActivity }: { onActivity: () => void }) {
         model?: string
         suggestions?: string[]
         device_requests?: DeviceRequest[]
+        sources?: { title: string; url: string }[]
+        timings?: { prep_ms: number; ai_ms: number; total_ms: number }
       } | null
       if (!result?.reply) {
         setMessages((current) => current.filter((m) => m.id !== pendingId))
@@ -1557,6 +1561,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
       speak(replyText)
       if (result.version) setFunctionVersion(result.version)
       if (result.model) setAnsweredBy(result.model)
+      if (result.timings) setTimings(result.timings)
       if (result.conversation_id) setConversationId(result.conversation_id)
       const replyId = `reply-${Date.now()}`
       setMessages((current) => [
@@ -1567,6 +1572,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
           content: replyText,
           actions: result.actions,
           confirmations: result.confirmations,
+          sources: result.sources,
         },
       ])
       if (result.device_requests && result.device_requests.length > 0) {
@@ -1809,6 +1815,17 @@ function Chat({ onActivity }: { onActivity: () => void }) {
                     ))}
                   </div>
                 )}
+                {m.sources && m.sources.length > 0 && (
+                  <div className="sources">
+                    Sources:{' '}
+                    {m.sources.map((src, i) => (
+                      <a key={src.url} href={src.url} target="_blank" rel="noopener noreferrer">
+                        {src.title.length > 38 ? `${src.title.slice(0, 37)}…` : src.title}
+                        {i < (m.sources?.length ?? 0) - 1 ? ', ' : ''}
+                      </a>
+                    ))}
+                  </div>
+                )}
                 {m.confirmations && m.confirmations.length > 0 && (
                   <div className="confirm">
                     {m.confirmations.map((c) => (
@@ -1986,9 +2003,11 @@ function Chat({ onActivity }: { onActivity: () => void }) {
               onChange={(e) => {
                 const value = Number(e.target.value)
                 setPauseMs(value)
-                writeSetting('myla.pause', String(value))
+                writeSetting('myla.pauseV2', String(value))
               }}
             >
+              <option value={1000}>1 second (fastest)</option>
+              <option value={1500}>1.5 seconds</option>
               <option value={2000}>2 seconds</option>
               <option value={3000}>3 seconds</option>
               <option value={5000}>5 seconds</option>
@@ -2047,6 +2066,9 @@ function Chat({ onActivity }: { onActivity: () => void }) {
       <p className="muted small">
         Website version {WEB_VERSION} · Chat function version {functionVersion ?? 'not used yet'}
         {answeredBy ? ` · Last answer from ${answeredBy}` : ''}
+        {timings
+          ? ` · Last reply ${(timings.total_ms / 1000).toFixed(1)} s (AI ${(timings.ai_ms / 1000).toFixed(1)} s)`
+          : ''}
       </p>
     </section>
     {voiceActive && createPortal(voiceScreen, document.body)}
