@@ -1,5 +1,6 @@
 package app.myla.assistant;
 
+import android.app.Activity;
 import android.app.SearchManager;
 import android.app.admin.DevicePolicyManager;
 import android.content.ActivityNotFoundException;
@@ -8,6 +9,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import com.getcapacitor.JSArray;
@@ -345,6 +348,136 @@ public class MylaDevicePlugin extends Plugin {
       result.put("locked", false);
       result.put("reason", "Android would not lock the screen: " + e.getMessage());
     }
+    call.resolve(result);
+  }
+
+  // ---- Screenshots (through the accessibility service, which can only ask for a screenshot) ----
+
+  @PluginMethod
+  public void screenshotStatus(PluginCall call) {
+    JSObject result = new JSObject();
+    result.put("enabled", MylaAccessibilityService.instance != null);
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void openAccessibilitySettings(PluginCall call) {
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+    }
+    call.resolve(result);
+  }
+
+  private void scheduleCapture(final Handler handler, final long at, final String label, final boolean[] opened) {
+    handler.postDelayed(
+      new Runnable() {
+        @Override
+        public void run() {
+          boolean ok = false;
+          String reason = "";
+          MylaAccessibilityService service = MylaAccessibilityService.instance;
+          if (!opened[0]) {
+            reason = "I could not open it.";
+          } else if (service == null) {
+            reason = "Screenshots were switched off.";
+          } else {
+            ok = service.screenshot();
+            if (!ok) reason = "Android did not accept the screenshot request.";
+          }
+          JSObject event = new JSObject();
+          event.put("label", label);
+          event.put("ok", ok);
+          event.put("reason", reason);
+          notifyListeners("screenshotDone", event, true);
+        }
+      },
+      at
+    );
+  }
+
+  // Takes a screenshot of the screen behind Myla (apps empty) or opens each app in turn and
+  // captures it. It reports back that it is scheduled; each capture is reported later with
+  // the screenshotDone event.
+  @PluginMethod
+  public void takeScreenshots(PluginCall call) {
+    JSObject result = new JSObject();
+    if (MylaAccessibilityService.instance == null) {
+      result.put("scheduled", false);
+      result.put("reason", "Screenshots are not allowed yet. Turn on Myla in your phone's Accessibility settings (More, Phone, Allow screenshots).");
+      call.resolve(result);
+      return;
+    }
+    List<String> extra = readList(call, "blocked");
+    JSArray names = call.getArray("apps");
+    Integer delayArg = call.getInt("delayMs", 3000);
+    long delay = Math.max(1000, Math.min(8000, delayArg == null ? 3000 : delayArg));
+    List<AppEntry> targets = new ArrayList<>();
+    StringBuilder skipped = new StringBuilder();
+    int wanted = 0;
+    if (names != null) {
+      for (int i = 0; i < names.length() && targets.size() < 4; i++) {
+        String name = names.optString(i, "").trim();
+        if (name.isEmpty()) continue;
+        wanted++;
+        AppEntry app = textIsBlocked(name, extra) ? null : findApp(name);
+        if (app == null || appIsBlocked(app, extra)) {
+          if (skipped.length() > 0) skipped.append(", ");
+          skipped.append(name);
+          continue;
+        }
+        targets.add(app);
+      }
+    }
+    if (wanted > 0 && targets.isEmpty()) {
+      result.put("scheduled", false);
+      result.put("reason", "I could not open " + skipped + " (not found, or a banking or financial app, which I never open).");
+      call.resolve(result);
+      return;
+    }
+    Handler handler = new Handler(Looper.getMainLooper());
+    final PackageManager pm = getContext().getPackageManager();
+    long at = 0;
+    if (targets.isEmpty()) {
+      // The screen behind Myla: step aside first, then capture.
+      Activity activity = getActivity();
+      if (activity != null) activity.moveTaskToBack(true);
+      at = delay;
+      scheduleCapture(handler, at, "the screen you were on", new boolean[] { true });
+      result.put("count", 1);
+    } else {
+      for (final AppEntry app : targets) {
+        final boolean[] opened = { false };
+        handler.postDelayed(
+          new Runnable() {
+            @Override
+            public void run() {
+              Intent launch = pm.getLaunchIntentForPackage(app.packageName);
+              if (launch == null) return;
+              launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+              try {
+                getContext().startActivity(launch);
+                opened[0] = true;
+              } catch (Exception ignored) {
+                // reported when the capture time comes
+              }
+            }
+          },
+          at
+        );
+        at += delay;
+        scheduleCapture(handler, at, app.label, opened);
+        at += 1500;
+      }
+      result.put("count", targets.size());
+    }
+    result.put("scheduled", true);
+    if (skipped.length() > 0) result.put("skipped", skipped.toString());
     call.resolve(result);
   }
 }

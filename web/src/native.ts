@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import type { PluginListenerHandle } from '@capacitor/core'
 import { LocalNotifications } from '@capacitor/local-notifications'
 import { SpeechRecognition } from '@capgo/capacitor-speech-recognition'
 import { TextToSpeech } from '@capacitor-community/text-to-speech'
@@ -489,6 +490,18 @@ interface MylaDevicePlugin {
   adminStatus(): Promise<{ active: boolean }>
   requestAdmin(): Promise<{ requested: boolean; reason?: string }>
   openAdminSettings(): Promise<{ opened: boolean }>
+  screenshotStatus(): Promise<{ enabled: boolean }>
+  openAccessibilitySettings(): Promise<{ opened: boolean }>
+  takeScreenshots(options: { apps: string[]; delayMs: number; blocked: string[] }): Promise<{
+    scheduled: boolean
+    count?: number
+    skipped?: string
+    reason?: string
+  }>
+  addListener(
+    eventName: 'screenshotDone',
+    listener: (event: { label: string; ok: boolean; reason?: string }) => void,
+  ): Promise<PluginListenerHandle>
 }
 
 const MylaDevice = registerPlugin<MylaDevicePlugin>('MylaDevice')
@@ -553,6 +566,36 @@ export async function deviceRequestAdmin(): Promise<{ opened: boolean; detail: s
   }
 }
 
+// Whether Myla may ask Android for screenshots (the accessibility switch is on).
+export async function deviceScreenshotsAllowed(): Promise<boolean> {
+  try {
+    return (await MylaDevice.screenshotStatus()).enabled
+  } catch {
+    return false
+  }
+}
+
+export async function deviceOpenAccessibility(): Promise<boolean> {
+  try {
+    return (await MylaDevice.openAccessibilitySettings()).opened
+  } catch {
+    return false
+  }
+}
+
+// Each screenshot is reported when it happens, even if Myla was in the background at the time.
+export async function onScreenshotDone(
+  callback: (event: { label: string; ok: boolean; reason?: string }) => void,
+): Promise<() => void> {
+  if (!isNative) return () => {}
+  try {
+    const handle = await MylaDevice.addListener('screenshotDone', callback)
+    return () => void handle.remove()
+  } catch {
+    return () => {}
+  }
+}
+
 // Carries out one request from Myla and reports the real outcome.
 export async function runDeviceAction(
   action: string,
@@ -586,6 +629,21 @@ export async function runDeviceAction(
         return { ok: false, detail: `Opened ${result.label ?? 'the music app'}, but it would not start "${query}" by itself. Search for it there.` }
       }
       return { ok: false, detail: result.reason ?? 'Could not start the music.' }
+    }
+    if (action === 'take_screenshot') {
+      const apps = Array.isArray(args.apps) ? (args.apps as unknown[]).map((a) => String(a)) : []
+      const delayMs = Math.round(Number(args.delay_seconds ?? 3) * 1000)
+      const caption = String(args.caption ?? '').trim()
+      const result = await MylaDevice.takeScreenshots({ apps, delayMs, blocked })
+      if (!result.scheduled) return { ok: false, detail: result.reason ?? 'Could not start the screenshot.' }
+      const count = result.count ?? 1
+      return {
+        ok: true,
+        detail:
+          `${count > 1 ? `${count} screenshots are` : 'A screenshot is'} scheduled${caption ? ` (note: ${caption})` : ''}. ` +
+          'Android saves them to your gallery, and I will tell you if one fails.' +
+          (result.skipped ? ` Skipped: ${result.skipped}.` : ''),
+      }
     }
     if (action === 'lock_phone') {
       const result = await MylaDevice.lockScreen()

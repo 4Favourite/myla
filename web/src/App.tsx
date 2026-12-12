@@ -9,12 +9,15 @@ import {
   deviceAdminActive,
   deviceApps,
   deviceAvailable,
+  deviceOpenAccessibility,
   deviceRequestAdmin,
+  deviceScreenshotsAllowed,
   listenForDelivery,
   nativeSpeak,
   nativeSpeechReady,
   nativeStopSpeaking,
   nativeVoices,
+  onScreenshotDone,
   openExactAlarmSettings,
   requestNotifications,
   runDeviceAction,
@@ -29,7 +32,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9f'
+const WEB_VERSION = '9h'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -549,7 +552,6 @@ function Dashboard({ email }: { email: string }) {
             value={newDue}
             onChange={(e) => setNewDue(e.target.value)}
           />
-          <p className="muted small">Due times are in {activeZone()} time.</p>
           <button className="btn" type="submit" disabled={saving || !newTitle.trim()}>
             {saving ? 'Saving…' : 'Add'}
           </button>
@@ -707,18 +709,18 @@ function BuildQueue({ version }: { version: number }) {
 
   const waiting = requests.filter((r) => r.status === 'waiting to be built')
 
-  async function markBuilt(request: FeatureRequest) {
+  async function closeRequest(request: FeatureRequest, reason: 'built' | 'duplicate') {
     setError(null)
     setNotice(null)
     try {
       const { error: invokeError } = await supabase.functions.invoke('chat', {
-        body: { action: 'feature_close', number: request.number, client: localClientTime() },
+        body: { action: 'feature_close', number: request.number, reason, client: localClientTime() },
       })
       if (invokeError) {
         setError(await describeFunctionError(invokeError))
         return
       }
-      setNotice(`Request #${request.number} marked as built.`)
+      setNotice(reason === 'built' ? `Request #${request.number} marked as built.` : `Request #${request.number} removed as a duplicate.`)
       await load()
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Something went wrong.')
@@ -741,11 +743,6 @@ function BuildQueue({ version }: { version: number }) {
   return (
     <section className="section">
       <h2>Build queue</h2>
-      <p className="muted small">
-        Tell Myla about a feature you want (for example: “Myla, add a way to track my expenses”). She writes it up
-        here. Nothing builds by itself: when you ask Claude in your build chat to build the queue, it builds the
-        waiting requests one by one and you review the result.
-      </p>
       {error && (
         <p className="error" role="alert">
           {error}
@@ -776,9 +773,14 @@ function BuildQueue({ version }: { version: number }) {
               </span>
             </div>
             {r.status === 'waiting to be built' && (
-              <button className="btn ghost small" onClick={() => void markBuilt(r)}>
-                Mark built
-              </button>
+              <span className="email-actions">
+                <button className="btn ghost small" onClick={() => void closeRequest(r, 'built')}>
+                  Built
+                </button>
+                <button className="btn ghost small" onClick={() => void closeRequest(r, 'duplicate')}>
+                  Duplicate
+                </button>
+              </span>
             )}
           </li>
         ))}
@@ -1079,6 +1081,24 @@ function Chat({ onActivity }: { onActivity: () => void }) {
   const canActRef = useRef(false)
   useEffect(() => {
     if (isNative) void deviceAvailable().then((ok) => (canActRef.current = ok))
+  }, [])
+  // Each screenshot is reported when it happens, even if Myla was in the background.
+  useEffect(() => {
+    let stop: (() => void) | null = null
+    let cancelled = false
+    void onScreenshotDone((event) => {
+      const text = event.ok
+        ? `Android accepted the screenshot request for ${event.label}. It should be in your gallery.`
+        : `I could not take the screenshot of ${event.label}. ${event.reason ?? ''}`.trim()
+      setMessages((current) => [...current, { id: `shot-${Date.now()}-${Math.random()}`, role: 'assistant', content: text }])
+    }).then((fn) => {
+      if (cancelled) fn()
+      else stop = fn
+    })
+    return () => {
+      cancelled = true
+      if (stop) stop()
+    }
   }, [])
   useEffect(() => {
     sendTextRef.current = sendText
@@ -1754,6 +1774,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
           confirm: { id: confirmationId, decision },
           conversation_id: conversationId,
           client: localClientTime(),
+          device: canActRef.current,
         },
       })
       if (invokeError) {
@@ -1914,14 +1935,11 @@ function Chat({ onActivity }: { onActivity: () => void }) {
     <>
     <section className="section">
       <h2>Talk to Myla</h2>
-      <p className="muted small">Myla can read and change your tasks. She asks you before deleting anything.</p>
       <div className="card chat">
         <div className="chat-list" ref={listRef}>
           {!ready ? (
             <p className="muted">Loading…</p>
-          ) : messages.length === 0 ? (
-            <p className="muted">Say hello to start.</p>
-          ) : (
+          ) : messages.length === 0 ? null : (
             messages.map((m) => (
               <div key={m.id} className={`bubble ${m.role}`}>
                 {m.content}
@@ -2177,19 +2195,23 @@ function Chat({ onActivity }: { onActivity: () => void }) {
             </>
           )}
         </div>
+        
+      </div>
+      <details className="advanced">
+        <summary className="small">Details</summary>
         <p className="muted small">
           {voiceSupported
             ? 'Voice input uses your phone or browser’s own speech service, which may send your audio to its maker. Voices vary by device.'
             : 'Voice input is not available here.'}
         </p>
-      </div>
-      <p className="muted small">
+        <p className="muted small">
         Website version {WEB_VERSION} · Chat function version {functionVersion ?? 'not used yet'}
         {answeredBy ? ` · Last answer from ${answeredBy}` : ''}
         {timings
           ? ` · Last reply ${(timings.total_ms / 1000).toFixed(1)} s (AI ${(timings.ai_ms / 1000).toFixed(1)} s)`
           : ''}
       </p>
+      </details>
     </section>
     {voiceActive && createPortal(voiceScreen, document.body)}
     </>
@@ -2234,9 +2256,6 @@ function Activity({ version }: { version: number }) {
   return (
     <section className="section">
       <h2>Recent activity</h2>
-      <p className="muted small">
-        What Myla actually did, as recorded by the backend. She cannot edit this list.
-      </p>
       {error && (
         <p className="error" role="alert">
           {error}
@@ -2328,7 +2347,7 @@ function Reminders({ version }: { version: number }) {
     <section className="section">
       <h2>Reminders</h2>
       {items.length === 0 && !error && (
-        <p className="muted">No reminders waiting. Ask Myla to remind you of something.</p>
+        <p className="muted">No reminders.</p>
       )}
       {hasDevice === false && (
         <p className="muted small">
@@ -2449,10 +2468,6 @@ function Memory({ version }: { version: number }) {
   return (
     <section className="section">
       <h2>Memory</h2>
-      <p className="muted small">
-        What Myla remembers about you. Projects and commitments are saved at once. Anything else waits
-        here for your approval.
-      </p>
       {error && (
         <p className="error" role="alert">
           {error}
@@ -2678,11 +2693,6 @@ function Settings({ onSaved }: { onSaved: () => void }) {
   return (
     <section className="section">
       <h2>Settings</h2>
-      <p className="muted small">
-        The morning summary time and switch are used by the Android app: it shows a daily alert, and
-        tapping it asks Myla for your summary. Quiet hours and the nudge limit are saved for later and
-        do nothing yet.
-      </p>
       <form className="card settings" onSubmit={save}>
         <label>
           What Myla calls you
@@ -2746,6 +2756,15 @@ function Settings({ onSaved }: { onSaved: () => void }) {
         <button className="btn" type="submit" disabled={saving}>
           {saving ? 'Saving…' : 'Save settings'}
         </button>
+        <details className="advanced">
+          <summary className="small">About and privacy</summary>
+          <p className="muted small">
+            Myla reads your email read-only: she cannot send, change or delete anything, and email text is treated as
+            information, never as instructions. Banking, payment and other financial apps are never opened. Screenshots
+            stay on your phone: Myla never reads or uploads them. Quiet hours and the nudge limit are saved for later
+            and do nothing yet.
+          </p>
+        </details>
       </form>
     </section>
   )
@@ -2760,6 +2779,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
   const [busy, setBusy] = useState(false)
   const [actionsReady, setActionsReady] = useState<boolean | null>(null)
   const [lockAllowed, setLockAllowed] = useState(false)
+  const [shotAllowed, setShotAllowed] = useState(false)
   const [apps, setApps] = useState<DeviceApp[]>([])
   const [musicPackage, setMusicPackage] = useState(() => readSetting('myla.musicApp') ?? '')
   const [blockedApps, setBlockedApps] = useState(() => readSetting('myla.blockedApps') ?? '')
@@ -2770,6 +2790,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
     setActionsReady(ready)
     if (ready) {
       setLockAllowed(await deviceAdminActive())
+      setShotAllowed(await deviceScreenshotsAllowed())
       setApps(await deviceApps())
     }
   }, [])
@@ -2777,6 +2798,15 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
   useEffect(() => {
     void loadActions()
   }, [loadActions, version])
+
+  // Coming back from Android's settings screens: check the permissions again.
+  useEffect(() => {
+    const onShow = () => {
+      if (document.visibilityState === 'visible') void loadActions()
+    }
+    document.addEventListener('visibilitychange', onShow)
+    return () => document.removeEventListener('visibilitychange', onShow)
+  }, [loadActions])
 
   const run = useCallback(async () => {
     try {
@@ -2919,6 +2949,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
             {actionsReady === null ? 'checking' : actionsReady ? 'available' : 'not available in this version of the app'}
           </span>
           {actionsReady && <span>Locking the screen: {lockAllowed ? 'allowed' : 'not allowed yet'}</span>}
+          {actionsReady && <span>Screenshots: {shotAllowed ? 'allowed' : 'not allowed yet'}</span>}
         </div>
         {actionsReady && !lockAllowed && (
           <>
@@ -2927,9 +2958,23 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
                 Allow locking
               </button>
             </div>
-            <p className="muted small">
-              If no screen opens: open your phone Settings, search for “Device admin apps”, choose Myla and tap Activate.
-            </p>
+          </>
+        )}
+        {actionsReady && !shotAllowed && (
+          <>
+            <div className="quick">
+              <button
+                className="btn small"
+                disabled={busy}
+                onClick={() =>
+                  void act(async () => {
+                    await deviceOpenAccessibility()
+                  }, 'Find Myla screenshots in the list (it may be under Installed apps or Downloaded apps), turn it on and allow it, then come back. If the switch is greyed out: App info for Myla, the three dots, Allow restricted settings.')
+                }
+              >
+                Allow screenshots
+              </button>
+            </div>
           </>
         )}
         {actionsReady && (
@@ -2952,11 +2997,6 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
                 ))}
               </select>
             </label>
-            <p className="muted small">
-              Opening an app and playing a song are different requests: to play a song, Myla must send it to a music
-              app. She picks Spotify, YouTube Music, Boomplay or Audiomack automatically, or the app you name when you
-              ask. Choose one here only if you want to force it.
-            </p>
             <label className="field">
               <span>Apps Myla must never open (separate with commas)</span>
               <input
@@ -2968,14 +3008,16 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
                 }}
               />
             </label>
-            <p className="muted small">Banking, payment and other financial apps are always blocked.</p>
           </details>
         )}
-        <p className="muted small">
+        <details className="advanced">
+          <summary className="small">Alert tips</summary>
+          <p className="muted small">
           On Xiaomi and Redmi phones, allow autostart for Myla and set its battery option to No
           restrictions, or alerts may arrive late. If you restart the phone, open Myla once so it can
           schedule your reminders again.
         </p>
+        </details>
       </div>
     </section>
   )
@@ -3230,10 +3272,6 @@ function Email({ onTaskAdded }: { onTaskAdded: () => void }) {
   return (
     <section className="section">
       <h2>Email</h2>
-      <p className="muted small">
-        Read-only: Myla can look at your inbox but cannot send, change or delete anything. Email text is
-        treated as information, never as instructions.
-      </p>
 
       <div className="card email-controls">
         <div className="quick">
@@ -3313,9 +3351,6 @@ function Email({ onTaskAdded }: { onTaskAdded: () => void }) {
             Add rule
           </button>
         </form>
-        <p className="muted small">
-          You can also just tell Myla in Chat, for example: Always look out for emails about invoices.
-        </p>
         {rules
           .filter((r) => r.status === 'active')
           .map((r) => (

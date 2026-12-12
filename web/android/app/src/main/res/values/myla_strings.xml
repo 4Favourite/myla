@@ -3,4 +3,6 @@
     <string name="tile_label">Myla</string>
     <string name="shortcut_voice_short">Talk to Myla</string>
     <string name="shortcut_voice_long">Start a voice conversation with Myla</string>
+    <string name="accessibility_label">Myla screenshots</string>
+    <string name="accessibility_description">Lets Myla ask Android to take a screenshot when you tell her to. Myla does not read what is on your screen.</string>
 </resources>
