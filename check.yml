@@ -1,0 +1,38 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+      - name: Build (type check and bundle)
+        run: npm run build
+
+  flag-risky-changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Warn when a change touches migrations, permissions or native code
+        run: |
+          git fetch origin "${{ github.base_ref }}"
+          changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          echo "$changed"
+          if echo "$changed" | grep -E '^(supabase/migrations/|web/android/app/src/main/AndroidManifest.xml|web/android/app/src/main/java/|CLAUDE.md)'; then
+            echo "::warning::This change touches database migrations, Android permissions or native code, or the AI rules. Read it carefully before merging."
+          fi
