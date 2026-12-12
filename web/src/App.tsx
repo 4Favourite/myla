@@ -29,7 +29,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9d'
+const WEB_VERSION = '9f'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -96,7 +96,7 @@ function formatDevice(iso: string): string {
 }
 
 type Tab = 'today' | 'chat' | 'email' | 'reminders' | 'more'
-type MoreTab = 'memory' | 'phone' | 'settings' | 'activity'
+type MoreTab = 'memory' | 'phone' | 'build' | 'settings' | 'activity'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'today', label: 'Home' },
@@ -171,6 +171,7 @@ type Task = {
 const MORE_TABS: { id: MoreTab; label: string }[] = [
   { id: 'memory', label: 'Memory' },
   { id: 'phone', label: 'Phone' },
+  { id: 'build', label: 'Build' },
   { id: 'settings', label: 'Settings' },
   { id: 'activity', label: 'Activity' },
 ]
@@ -629,6 +630,9 @@ function Dashboard({ email }: { email: string }) {
             </section>
           )}
         </div>
+        <div hidden={moreTab !== 'build'}>
+          <BuildQueue version={activityVersion} />
+        </div>
         <div hidden={moreTab !== 'settings'}>
           <Settings
             onSaved={() => {
@@ -664,6 +668,122 @@ function Dashboard({ email }: { email: string }) {
         ))}
       </nav>
     </main>
+  )
+}
+
+type FeatureRequest = { number: number; title: string; status: string; url: string }
+
+// The build queue: what you asked Myla to get, and what is still waiting to be built.
+function BuildQueue({ version }: { version: number }) {
+  const [requests, setRequests] = useState<FeatureRequest[]>([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [loaded, setLoaded] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const { data, error: invokeError } = await supabase.functions.invoke('chat', {
+        body: { action: 'feature_feed', client: localClientTime() },
+      })
+      if (invokeError) {
+        setError(await describeFunctionError(invokeError))
+        return
+      }
+      setRequests((data as { requests?: FeatureRequest[] } | null)?.requests ?? [])
+      setLoaded(true)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Something went wrong.')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void load()
+  }, [load, version])
+
+  const waiting = requests.filter((r) => r.status === 'waiting to be built')
+
+  async function markBuilt(request: FeatureRequest) {
+    setError(null)
+    setNotice(null)
+    try {
+      const { error: invokeError } = await supabase.functions.invoke('chat', {
+        body: { action: 'feature_close', number: request.number, client: localClientTime() },
+      })
+      if (invokeError) {
+        setError(await describeFunctionError(invokeError))
+        return
+      }
+      setNotice(`Request #${request.number} marked as built.`)
+      await load()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Something went wrong.')
+    }
+  }
+
+  async function copyPrompt() {
+    const lines = waiting.map((r) => `#${r.number}: ${r.title}`)
+    const text =
+      'Build the open Myla feature requests from my GitHub repository (issues labelled myla-request), one at a time, following CLAUDE.md. ' +
+      `Open requests:\n${lines.join('\n')}`
+    try {
+      await navigator.clipboard.writeText(text)
+      setNotice('Copied. Paste it into your build chat with Claude.')
+    } catch {
+      setError('Could not copy. Select the requests and copy them by hand.')
+    }
+  }
+
+  return (
+    <section className="section">
+      <h2>Build queue</h2>
+      <p className="muted small">
+        Tell Myla about a feature you want (for example: “Myla, add a way to track my expenses”). She writes it up
+        here. Nothing builds by itself: when you ask Claude in your build chat to build the queue, it builds the
+        waiting requests one by one and you review the result.
+      </p>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {notice && <p className="muted small">{notice}</p>}
+      <div className="quick">
+        <button className="btn ghost small" onClick={() => void load()} disabled={loading}>
+          {loading ? 'Loading…' : 'Refresh'}
+        </button>
+        <button className="btn small" onClick={() => void copyPrompt()} disabled={waiting.length === 0}>
+          Copy build message
+        </button>
+      </div>
+      {loaded && requests.length === 0 && <p className="muted">No requests yet.</p>}
+      <ul className="list">
+        {requests.map((r) => (
+          <li key={r.number} className="task">
+            <div className="task-body">
+              <span className="title">
+                #{r.number} {r.title}
+              </span>
+              <span className={r.status === 'waiting to be built' ? 'due overdue' : 'due'}>
+                {r.status === 'waiting to be built' ? 'Waiting to be built' : 'Built or closed'} ·{' '}
+                <a href={r.url} target="_blank" rel="noopener noreferrer">
+                  Open on GitHub
+                </a>
+              </span>
+            </div>
+            {r.status === 'waiting to be built' && (
+              <button className="btn ghost small" onClick={() => void markBuilt(r)}>
+                Mark built
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
   )
 }
 

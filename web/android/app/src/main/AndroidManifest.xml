@@ -37,6 +37,27 @@
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
 
+        <!-- Lets Myla be chosen as the phone's digital assistant (power-button long press). -->
+        <service
+            android:name=".MylaVoiceInteractionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service" />
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+        </service>
+        <service
+            android:name=".MylaVoiceInteractionSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+        <service
+            android:name=".MylaRecognitionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
+
         <!-- A "Myla" tile for the pull-down quick settings panel. -->
         <service
             android:name=".MylaTileService"
