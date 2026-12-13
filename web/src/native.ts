@@ -491,6 +491,11 @@ interface MylaDevicePlugin {
   requestAdmin(): Promise<{ requested: boolean; reason?: string }>
   openAdminSettings(): Promise<{ opened: boolean }>
   screenshotStatus(): Promise<{ enabled: boolean }>
+  isOverlay(): Promise<{ overlay: boolean }>
+  finishOverlay(): Promise<void>
+  backgroundStatus(): Promise<{ overlay: boolean }>
+  openOverlaySettings(): Promise<{ opened: boolean }>
+  openAppPermissions(): Promise<{ opened: boolean }>
   openAccessibilitySettings(): Promise<{ opened: boolean }>
   takeScreenshots(options: { apps: string[]; delayMs: number; blocked: string[] }): Promise<{
     scheduled: boolean
@@ -563,6 +568,49 @@ export async function deviceRequestAdmin(): Promise<{ opened: boolean; detail: s
       : { opened: false, detail: result.reason ?? 'Android would not open the screen.' }
   } catch (caught) {
     return { opened: false, detail: caught instanceof Error ? caught.message : 'Android would not open the screen.' }
+  }
+}
+
+// True when this is the see-through panel opened by the power-button gesture.
+export async function deviceIsOverlay(): Promise<boolean> {
+  if (!isNative) return false
+  try {
+    return (await MylaDevice.isOverlay()).overlay
+  } catch {
+    return false
+  }
+}
+
+export async function deviceFinishOverlay(): Promise<void> {
+  try {
+    await MylaDevice.finishOverlay()
+  } catch {
+    // not in the panel
+  }
+}
+
+// Whether Myla may open an app while another app is in front ("display over other apps").
+export async function deviceBackgroundAllowed(): Promise<boolean> {
+  try {
+    return (await MylaDevice.backgroundStatus()).overlay
+  } catch {
+    return false
+  }
+}
+
+export async function deviceOpenOverlaySettings(): Promise<boolean> {
+  try {
+    return (await MylaDevice.openOverlaySettings()).opened
+  } catch {
+    return false
+  }
+}
+
+export async function deviceOpenAppPermissions(): Promise<boolean> {
+  try {
+    return (await MylaDevice.openAppPermissions()).opened
+  } catch {
+    return false
   }
 }
 

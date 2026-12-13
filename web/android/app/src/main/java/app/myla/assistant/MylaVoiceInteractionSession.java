@@ -15,9 +15,9 @@ public class MylaVoiceInteractionSession extends VoiceInteractionSession {
   @Override
   public void onShow(Bundle args, int showFlags) {
     super.onShow(args, showFlags);
-    Intent intent = new Intent(getContext(), MainActivity.class);
-    intent.setAction(MainActivity.VOICE_ACTION);
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    // A see-through panel over the current app, not a switch to the full Myla app.
+    Intent intent = new Intent(getContext(), OverlayActivity.class);
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
     startAssistantActivity(intent);
     hide();
   }

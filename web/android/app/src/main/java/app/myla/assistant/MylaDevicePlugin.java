@@ -9,10 +9,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.widget.Toast;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -351,6 +353,72 @@ public class MylaDevicePlugin extends Plugin {
     call.resolve(result);
   }
 
+  // ---- The see-through panel (power-button gesture) ----
+
+  @PluginMethod
+  public void isOverlay(PluginCall call) {
+    JSObject result = new JSObject();
+    result.put("overlay", getActivity() instanceof OverlayActivity);
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void finishOverlay(PluginCall call) {
+    Activity activity = getActivity();
+    if (activity instanceof OverlayActivity) activity.finish();
+    call.resolve();
+  }
+
+  // ---- Opening apps while Myla is in the background (needed for several screenshots in a row) ----
+
+  @PluginMethod
+  public void backgroundStatus(PluginCall call) {
+    JSObject result = new JSObject();
+    result.put("overlay", Settings.canDrawOverlays(getContext()));
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void openOverlaySettings(PluginCall call) {
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getContext().getPackageName()));
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+    }
+    call.resolve(result);
+  }
+
+  // Xiaomi keeps one more switch ("Display pop-up windows while running in the background").
+  @PluginMethod
+  public void openAppPermissions(PluginCall call) {
+    JSObject result = new JSObject();
+    try {
+      Intent xiaomi = new Intent("miui.intent.action.APP_PERM_EDITOR");
+      xiaomi.setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity");
+      xiaomi.putExtra("extra_pkgname", getContext().getPackageName());
+      xiaomi.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(xiaomi);
+      result.put("opened", true);
+      call.resolve(result);
+      return;
+    } catch (Exception ignored) {
+      // not a Xiaomi phone, or the screen moved: use the normal app info screen
+    }
+    try {
+      Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getContext().getPackageName()));
+      details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(details);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+    }
+    call.resolve(result);
+  }
+
   // ---- Screenshots (through the accessibility service, which can only ask for a screenshot) ----
 
   @PluginMethod
@@ -374,27 +442,62 @@ public class MylaDevicePlugin extends Plugin {
     call.resolve(result);
   }
 
-  private void scheduleCapture(final Handler handler, final long at, final String label, final boolean[] opened) {
+  private void reportCapture(final Context appContext, String label, boolean ok, String reason) {
+    JSObject event = new JSObject();
+    event.put("label", label);
+    event.put("ok", ok);
+    event.put("reason", reason);
+    notifyListeners("screenshotDone", event, true);
+    // A short message on screen as well: the app window may be gone by now.
+    String text = ok ? "Screenshot requested: " + label : "Screenshot failed: " + label + ". " + reason;
+    Toast.makeText(appContext, text, Toast.LENGTH_LONG).show();
+  }
+
+  // Captures once the target app is in front. If it is not in front yet, it waits a little
+  // longer once; if it still is not, it says so instead of capturing the wrong screen.
+  private void scheduleCapture(
+    final Handler handler,
+    final Context appContext,
+    long at,
+    final String label,
+    final String targetPackage,
+    final boolean[] opened
+  ) {
     handler.postDelayed(
       new Runnable() {
         @Override
         public void run() {
-          boolean ok = false;
-          String reason = "";
-          MylaAccessibilityService service = MylaAccessibilityService.instance;
-          if (!opened[0]) {
-            reason = "I could not open it.";
-          } else if (service == null) {
-            reason = "Screenshots were switched off.";
-          } else {
-            ok = service.screenshot();
-            if (!ok) reason = "Android did not accept the screenshot request.";
+          final MylaAccessibilityService service = MylaAccessibilityService.instance;
+          if (service == null) {
+            reportCapture(appContext, label, false, "Screenshots were switched off.");
+            return;
           }
-          JSObject event = new JSObject();
-          event.put("label", label);
-          event.put("ok", ok);
-          event.put("reason", reason);
-          notifyListeners("screenshotDone", event, true);
+          if (targetPackage.isEmpty()) {
+            reportCapture(appContext, label, service.screenshot(), "Android did not accept the screenshot request.");
+            return;
+          }
+          if (!opened[0]) {
+            reportCapture(appContext, label, false, "Android did not let me open it. Allow Myla to display over other apps and, on Xiaomi, to display pop-up windows in the background (More, Phone).");
+            return;
+          }
+          if (targetPackage.equals(MylaAccessibilityService.frontApp)) {
+            reportCapture(appContext, label, service.screenshot(), "Android did not accept the screenshot request.");
+            return;
+          }
+          handler.postDelayed(
+            new Runnable() {
+              @Override
+              public void run() {
+                MylaAccessibilityService again = MylaAccessibilityService.instance;
+                if (again != null && targetPackage.equals(MylaAccessibilityService.frontApp)) {
+                  reportCapture(appContext, label, again.screenshot(), "Android did not accept the screenshot request.");
+                } else {
+                  reportCapture(appContext, label, false, "It did not come to the front, so I did not capture the wrong screen. Allow Myla to display over other apps and, on Xiaomi, to display pop-up windows in the background (More, Phone).");
+                }
+              }
+            },
+            1800
+          );
         }
       },
       at
@@ -403,7 +506,7 @@ public class MylaDevicePlugin extends Plugin {
 
   // Takes a screenshot of the screen behind Myla (apps empty) or opens each app in turn and
   // captures it. It reports back that it is scheduled; each capture is reported later with
-  // the screenshotDone event.
+  // the screenshotDone event and a short on-screen message.
   @PluginMethod
   public void takeScreenshots(PluginCall call) {
     JSObject result = new JSObject();
@@ -440,15 +543,20 @@ public class MylaDevicePlugin extends Plugin {
       call.resolve(result);
       return;
     }
+    final Context appContext = getContext().getApplicationContext();
+    final PackageManager pm = appContext.getPackageManager();
     Handler handler = new Handler(Looper.getMainLooper());
-    final PackageManager pm = getContext().getPackageManager();
     long at = 0;
     if (targets.isEmpty()) {
       // The screen behind Myla: step aside first, then capture.
       Activity activity = getActivity();
-      if (activity != null) activity.moveTaskToBack(true);
+      if (activity instanceof OverlayActivity) {
+        activity.finish();
+      } else if (activity != null) {
+        activity.moveTaskToBack(true);
+      }
       at = delay;
-      scheduleCapture(handler, at, "the screen you were on", new boolean[] { true });
+      scheduleCapture(handler, appContext, at, "the screen you were on", "", new boolean[] { true });
       result.put("count", 1);
     } else {
       for (final AppEntry app : targets) {
@@ -461,7 +569,7 @@ public class MylaDevicePlugin extends Plugin {
               if (launch == null) return;
               launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
               try {
-                getContext().startActivity(launch);
+                appContext.startActivity(launch);
                 opened[0] = true;
               } catch (Exception ignored) {
                 // reported when the capture time comes
@@ -471,7 +579,7 @@ public class MylaDevicePlugin extends Plugin {
           at
         );
         at += delay;
-        scheduleCapture(handler, at, app.label, opened);
+        scheduleCapture(handler, appContext, at, app.label, app.packageName, opened);
         at += 1500;
       }
       result.put("count", targets.size());

@@ -1,9 +1,15 @@
 package app.myla.assistant;
 
 import android.content.Intent;
+import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.View;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -16,7 +22,27 @@ public class MainActivity extends BridgeActivity {
     // Register Myla's own phone-actions plugin before the app starts.
     registerPlugin(MylaDevicePlugin.class);
     super.onCreate(savedInstanceState);
+    keepClearOfSystemBars();
     handleVoiceIntent(getIntent());
+  }
+
+  // Newer Android draws apps under the status bar and the navigation bar. Keep Myla's
+  // content clear of them (and above the keyboard), on the app's own dark background.
+  private void keepClearOfSystemBars() {
+    getWindow().getDecorView().setBackgroundColor(Color.parseColor("#070B14"));
+    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView()).setAppearanceLightStatusBars(false);
+    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView()).setAppearanceLightNavigationBars(false);
+    final View content = findViewById(android.R.id.content);
+    ViewCompat.setOnApplyWindowInsetsListener(
+      content,
+      (view, insets) -> {
+        Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+        Insets keyboard = insets.getInsets(WindowInsetsCompat.Type.ime());
+        view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
+        return WindowInsetsCompat.CONSUMED;
+      }
+    );
+    ViewCompat.requestApplyInsets(content);
   }
 
   @Override

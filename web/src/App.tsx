@@ -9,7 +9,12 @@ import {
   deviceAdminActive,
   deviceApps,
   deviceAvailable,
+  deviceBackgroundAllowed,
+  deviceFinishOverlay,
+  deviceIsOverlay,
   deviceOpenAccessibility,
+  deviceOpenAppPermissions,
+  deviceOpenOverlaySettings,
   deviceRequestAdmin,
   deviceScreenshotsAllowed,
   listenForDelivery,
@@ -32,7 +37,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9i'
+const WEB_VERSION = '9j'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -83,19 +88,6 @@ function activeZone(): string {
 
 function tzOpt(): { timeZone: string } {
   return { timeZone: activeZone() }
-}
-
-// The same moment, shown on this device's own clock.
-function formatDevice(iso: string): string {
-  return new Intl.DateTimeFormat([], {
-    timeZone: deviceZone,
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
-  }).format(new Date(iso))
 }
 
 type Tab = 'today' | 'chat' | 'email' | 'more'
@@ -233,6 +225,16 @@ function dueTime(task: Task): number {
 export default function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [checking, setChecking] = useState(true)
+  // null while we find out whether this is the see-through panel from the power button
+  const [overlay, setOverlay] = useState<boolean | null>(isNative ? null : false)
+
+  useEffect(() => {
+    if (!isNative) return
+    void deviceIsOverlay().then((value) => {
+      setOverlay(value)
+      if (value) document.documentElement.classList.add('overlay-mode')
+    })
+  }, [])
 
   useEffect(() => {
     if (configError) return
@@ -256,13 +258,16 @@ export default function App() {
     )
   }
 
-  if (checking) {
+  if (checking || overlay === null) {
+    if (overlay) return null
     return (
       <main className="center">
         <p className="muted">Loading…</p>
       </main>
     )
   }
+
+  if (overlay) return session ? <Chat onActivity={() => {}} overlayMode /> : null
 
   return session ? <Dashboard email={session.user.email ?? ''} /> : <SignIn />
 }
@@ -1072,9 +1077,16 @@ async function describeFunctionError(err: unknown): Promise<string> {
   return err instanceof Error ? err.message : 'Something went wrong.'
 }
 
-function Chat({ onActivity }: { onActivity: () => void }) {
+function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; overlayMode?: boolean }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
-  const [conversationId, setConversationId] = useState<string | null>(null)
+  const [conversationId, setConversationIdState] = useState<string | null>(null)
+  const conversationIdRef = useRef<string | null>(null)
+  const freshChatRef = useRef(false)
+  // Always keep the ref in step, so a late-arriving load can never swap the conversation.
+  function setConversationId(id: string | null) {
+    conversationIdRef.current = id
+    setConversationIdState(id)
+  }
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [ready, setReady] = useState(false)
@@ -1202,7 +1214,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
         setReady(true)
         return
       }
-      if (convo) {
+      if (convo && !conversationIdRef.current) {
         const { data: rows, error: rowsError } = await supabase
           .from('messages')
           .select('id, role, content')
@@ -1213,7 +1225,8 @@ function Chat({ onActivity }: { onActivity: () => void }) {
         if (cancelled) return
         if (rowsError) {
           setError(`Could not load the messages: ${rowsError.message}`)
-        } else {
+        } else if (!conversationIdRef.current) {
+          // only if no message was sent in the meantime
           setConversationId(convo.id as string)
           setMessages((rows ?? []) as ChatMessage[])
         }
@@ -1574,6 +1587,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
     stopSpeaking()
     setVoiceActive(false)
     setVoicePaused(false)
+    if (overlayMode) void deviceFinishOverlay()
   }
 
   function togglePause() {
@@ -1625,8 +1639,13 @@ function Chat({ onActivity }: { onActivity: () => void }) {
         cancelListening()
         stopSpeaking()
       }
+      if (overlayMode) void deviceFinishOverlay()
     }
   })
+  // In the see-through panel, open the voice screen as soon as Myla is ready.
+  useEffect(() => {
+    if (overlayMode && ready) openVoiceRef.current()
+  }, [overlayMode, ready])
   useEffect(() => {
     const onHide = () => {
       if (document.visibilityState === 'hidden') hideVoiceRef.current()
@@ -1665,6 +1684,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
     if (sending) return
     setMessages([])
     setConversationId(null)
+    freshChatRef.current = true
     setError(null)
     setDraft('')
   }
@@ -1681,7 +1701,8 @@ function Chat({ onActivity }: { onActivity: () => void }) {
       const { data, error: invokeError } = await supabase.functions.invoke('chat', {
         body: {
           message: text,
-          conversation_id: conversationId,
+          conversation_id: conversationIdRef.current,
+          new: freshChatRef.current,
           client: localClientTime(),
           input_mode: mode,
           spoken: voiceActiveRef.current,
@@ -1722,7 +1743,10 @@ function Chat({ onActivity }: { onActivity: () => void }) {
       if (result.version) setFunctionVersion(result.version)
       if (result.model) setAnsweredBy(result.model)
       if (result.timings) setTimings(result.timings)
-      if (result.conversation_id) setConversationId(result.conversation_id)
+      if (result.conversation_id) {
+        setConversationId(result.conversation_id)
+        freshChatRef.current = false
+      }
       const replyId = `reply-${Date.now()}`
       setMessages((current) => [
         ...current,
@@ -1792,7 +1816,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
       const { data, error: invokeError } = await supabase.functions.invoke('chat', {
         body: {
           confirm: { id: confirmationId, decision },
-          conversation_id: conversationId,
+          conversation_id: conversationIdRef.current,
           client: localClientTime(),
           device: canActRef.current,
         },
@@ -1861,6 +1885,8 @@ function Chat({ onActivity }: { onActivity: () => void }) {
   const sessionMessages = messages.slice(voiceStartRef.current)
 
   const voiceScreen = (
+    <>
+    {overlayMode && <div className="vs-backdrop" onClick={closeVoiceMode} />}
     <div className={`voice-screen phase-${phase}`} role="dialog" aria-label="Voice conversation with Myla">
       <div className="vs-top">
         <div className="vs-title">
@@ -1949,6 +1975,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
         </div>
       )}
     </div>
+    </>
   )
 
   return (
@@ -2360,6 +2387,18 @@ function Reminders({ version }: { version: number }) {
     void load()
   }, [load, version])
 
+  async function clearMissed() {
+    const ids = items.filter((i) => new Date(i.remind_at).getTime() < Date.now()).map((i) => i.id)
+    if (ids.length === 0) return
+    const { error: clearError } = await supabase
+      .from('reminders')
+      .update({ status: 'cancelled' })
+      .in('id', ids)
+      .eq('status', 'scheduled')
+    if (clearError) setError(`Could not clear them: ${clearError.message}`)
+    else await load()
+  }
+
   async function cancel(item: Reminder) {
     const { data, error: cancelError } = await supabase
       .from('reminders')
@@ -2378,7 +2417,14 @@ function Reminders({ version }: { version: number }) {
 
   return (
     <section className="section">
-      <h2>Reminders</h2>
+      <div className="page-head">
+        <h2>Reminders</h2>
+        {items.some((i) => new Date(i.remind_at).getTime() < Date.now()) && (
+          <button className="btn ghost small" onClick={() => void clearMissed()}>
+            Clear missed
+          </button>
+        )}
+      </div>
       {items.length === 0 && !error && (
         <p className="muted">No reminders.</p>
       )}
@@ -2401,8 +2447,7 @@ function Reminders({ version }: { version: number }) {
                 <span className="title">{item.title}</span>
                 <span className={passed ? 'due overdue' : 'due'}>
                   {formatDue(item.remind_at)}
-                  {deviceZone !== activeZone() ? ` (${formatDevice(item.remind_at)} on this device)` : ''}
-                  {passed ? ' · time passed, delivery not confirmed' : ''}
+                  {passed ? ' · missed' : ''}
                 </span>
               </div>
               <button className="btn ghost small" onClick={() => void cancel(item)}>
@@ -2817,6 +2862,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
   const [actionsReady, setActionsReady] = useState<boolean | null>(null)
   const [lockAllowed, setLockAllowed] = useState(false)
   const [shotAllowed, setShotAllowed] = useState(false)
+  const [overlayAllowed, setOverlayAllowed] = useState(false)
   const [apps, setApps] = useState<DeviceApp[]>([])
   const [musicPackage, setMusicPackage] = useState(() => readSetting('myla.musicApp') ?? '')
   const [blockedApps, setBlockedApps] = useState(() => readSetting('myla.blockedApps') ?? '')
@@ -2828,6 +2874,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
     if (ready) {
       setLockAllowed(await deviceAdminActive())
       setShotAllowed(await deviceScreenshotsAllowed())
+      setOverlayAllowed(await deviceBackgroundAllowed())
       setApps(await deviceApps())
     }
   }, [])
@@ -2987,6 +3034,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
           </span>
           {actionsReady && <span>Locking the screen: {lockAllowed ? 'allowed' : 'not allowed yet'}</span>}
           {actionsReady && <span>Screenshots: {shotAllowed ? 'allowed' : 'not allowed yet'}</span>}
+          {actionsReady && <span>Opening apps from the background: {overlayAllowed ? 'allowed' : 'not allowed yet'}</span>}
         </div>
         {actionsReady && !lockAllowed && (
           <>
@@ -2996,6 +3044,34 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
               </button>
             </div>
           </>
+        )}
+        {actionsReady && (
+          <div className="quick">
+            {!overlayAllowed && (
+              <button
+                className="btn small"
+                disabled={busy}
+                onClick={() =>
+                  void act(async () => {
+                    await deviceOpenOverlaySettings()
+                  }, 'Turn on Display over other apps for Myla, then come back.')
+                }
+              >
+                Allow opening apps in a row
+              </button>
+            )}
+            <button
+              className="btn ghost small"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  await deviceOpenAppPermissions()
+                }, 'On Xiaomi, open Other permissions and allow Display pop-up windows while running in the background.')
+              }
+            >
+              Xiaomi permissions
+            </button>
+          </div>
         )}
         {actionsReady && !shotAllowed && (
           <>
