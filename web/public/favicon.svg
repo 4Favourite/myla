@@ -2,16 +2,16 @@
   <defs>
     <radialGradient id="core" cx="0.5" cy="0.5" r="0.5">
       <stop offset="0" stop-color="#fff"/>
-      <stop offset="0.45" stop-color="#a5f3fc"/>
-      <stop offset="1" stop-color="#22d3ee"/>
+      <stop offset="0.45" stop-color="#DCE8FF"/>
+      <stop offset="1" stop-color="#8FB8FF"/>
     </radialGradient>
   </defs>
-  <circle cx="32" cy="32" r="30" fill="#050b16"/>
-  <circle cx="32" cy="32" r="29" fill="none" stroke="#22d3ee" stroke-width="1.6" opacity="0.9"/>
-  <circle cx="32" cy="32" r="22" fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.8"/>
-  <circle cx="32" cy="32" r="14" fill="none" stroke="#22d3ee" stroke-width="1.2" opacity="0.5"/>
+  <circle cx="32" cy="32" r="30" fill="#070B14"/>
+  <circle cx="32" cy="32" r="29" fill="none" stroke="#8FB8FF" stroke-width="1.6" opacity="0.9"/>
+  <circle cx="32" cy="32" r="22" fill="none" stroke="#6EA0F0" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.8"/>
+  <circle cx="32" cy="32" r="14" fill="none" stroke="#8FB8FF" stroke-width="1.2" opacity="0.5"/>
   <circle cx="32" cy="32" r="8" fill="url(#core)"/>
-  <g stroke="#67e8f9" stroke-width="1.8" stroke-linecap="round">
+  <g stroke="#BCD4FF" stroke-width="1.8" stroke-linecap="round">
     <line x1="32" y1="1" x2="32" y2="6"/><line x1="32" y1="58" x2="32" y2="63"/>
     <line x1="1" y1="32" x2="6" y2="32"/><line x1="58" y1="32" x2="63" y2="32"/>
   </g>

@@ -32,7 +32,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9h'
+const WEB_VERSION = '9i'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -98,14 +98,13 @@ function formatDevice(iso: string): string {
   }).format(new Date(iso))
 }
 
-type Tab = 'today' | 'chat' | 'email' | 'reminders' | 'more'
-type MoreTab = 'memory' | 'phone' | 'build' | 'settings' | 'activity'
+type Tab = 'today' | 'chat' | 'email' | 'more'
+type MoreTab = 'reminders' | 'memory' | 'phone' | 'build' | 'settings' | 'activity'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'today', label: 'Home' },
-  { id: 'chat', label: 'Myla' },
+  { id: 'chat', label: 'Chat' },
   { id: 'email', label: 'Mail' },
-  { id: 'reminders', label: 'Remind' },
   { id: 'more', label: 'More' },
 ]
 
@@ -144,14 +143,6 @@ function TabIcon({ tab }: { tab: Tab }) {
       </svg>
     )
   }
-  if (tab === 'reminders') {
-    return (
-      <svg {...common}>
-        <path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8" />
-        <path d="M13.7 20a2 2 0 0 1-3.4 0" />
-      </svg>
-    )
-  }
   return (
     <svg {...common}>
       <line x1="4" y1="7" x2="20" y2="7" />
@@ -172,6 +163,7 @@ type Task = {
 }
 
 const MORE_TABS: { id: MoreTab; label: string }[] = [
+  { id: 'reminders', label: 'Reminders' },
   { id: 'memory', label: 'Memory' },
   { id: 'phone', label: 'Phone' },
   { id: 'build', label: 'Build' },
@@ -202,10 +194,15 @@ function Clock() {
     const timer = window.setInterval(() => setNow(new Date()), 15000)
     return () => window.clearInterval(timer)
   }, [])
+  const parts = new Intl.DateTimeFormat([], { ...tzOpt(), hour: 'numeric', minute: '2-digit', hour12: true }).formatToParts(now)
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? ''
   return (
-    <p className="hud-clock">
-      {now.toLocaleTimeString([], { ...tzOpt(), hour: 'numeric', minute: '2-digit', hour12: true })}
-    </p>
+    <>
+      <span className="dial-time">
+        {get('hour')}:{get('minute')}
+      </span>
+      <span className="dial-ampm">{get('dayPeriod')}</span>
+    </>
   )
 }
 
@@ -333,7 +330,7 @@ function Dashboard({ email }: { email: string }) {
   const [saving, setSaving] = useState(false)
   const [activityVersion, setActivityVersion] = useState(0)
   const [tab, setTab] = useState<Tab>('today')
-  const [moreTab, setMoreTab] = useState<MoreTab>('memory')
+  const [moreTab, setMoreTab] = useState<MoreTab>('reminders')
   const online = useOnline()
   const [displayName, setDisplayName] = useState('')
   const [zoneTick, setZoneTick] = useState(0)
@@ -470,6 +467,7 @@ function Dashboard({ email }: { email: string }) {
         .sort(byDue),
       upcoming: open.filter((t) => t.due_at && new Date(t.due_at) >= startOfTomorrow).sort(byDue),
       undated: open.filter((t) => !t.due_at),
+      doneToday: tasks.filter((t) => t.status === 'done' && t.completed_at && new Date(t.completed_at) >= startOfToday).length,
       done: tasks
         .filter((t) => t.status === 'done')
         .sort((a, b) => (b.completed_at ?? '').localeCompare(a.completed_at ?? ''))
@@ -483,37 +481,34 @@ function Dashboard({ email }: { email: string }) {
     day: 'numeric',
   })
 
-  const openCount = groups.overdue.length + groups.today.length + groups.upcoming.length + groups.undated.length
+  const remaining = groups.overdue.length + groups.today.length
+  const total = groups.doneToday + remaining
+  const progress = total === 0 ? 0 : groups.doneToday / total
+  const dialSub = total === 0 ? 'Nothing due today' : `${groups.doneToday} of ${total} done`
+  const nextTask = groups.overdue[0] ?? groups.today[0] ?? groups.upcoming[0] ?? null
+  const tabButton = (t: { id: Tab; label: string }) => (
+    <button
+      key={t.id}
+      className={t.id === tab ? 'tab current' : 'tab'}
+      onClick={() => setTab(t.id)}
+      aria-current={t.id === tab ? 'page' : undefined}
+    >
+      <TabIcon tab={t.id} />
+      <span>{t.label}</span>
+    </button>
+  )
 
   return (
     <main className="shell">
       <header className="hud-top">
         <div className="hud-brand">
-          <MylaMark size={34} />
+          <MylaMark size={28} />
           <span className="hud-word">MYLA</span>
         </div>
         <span className={online ? 'hud-link on' : 'hud-link'}>
           <i className="dot" /> {online ? 'Online' : 'Offline'}
         </span>
-        <button className="btn ghost small" onClick={() => void supabase.auth.signOut()}>
-          Sign out
-        </button>
       </header>
-
-      <section className="hud-hero">
-        <p className="hud-greet">
-          {greeting()}
-          {displayName ? `, ${displayName}` : ''}
-        </p>
-        <Clock />
-        <p className="hud-date">{todayLabel}</p>
-        {deviceZone !== activeZone() && (
-          <p className="hero-note">
-            Times follow your Settings timezone ({activeZone()}). This device is set to {deviceZone}.
-          </p>
-        )}
-        <p className="hud-who">{email}</p>
-      </section>
 
       {error && (
         <p className="error" role="alert">
@@ -522,56 +517,91 @@ function Dashboard({ email }: { email: string }) {
       )}
 
       <div hidden={tab !== 'today'}>
-        <div className="tiles">
-          <div className="tile tile-warn">
-            <span className="tile-number">{groups.overdue.length}</span>
-            <span className="tile-label">Overdue</span>
+        <section className="home-hero">
+          <div className="dial">
+            <svg viewBox="0 0 216 216" aria-hidden="true">
+              <circle className="dial-track" cx="108" cy="108" r="98" />
+              <circle
+                className="dial-progress"
+                cx="108"
+                cy="108"
+                r="98"
+                strokeDasharray={`${progress * 615.75} 615.75`}
+                transform="rotate(-90 108 108)"
+              />
+              <circle className="dial-dots" cx="108" cy="108" r="80" />
+            </svg>
+            <div className="dial-center">
+              <div className="dial-clock">
+                <Clock />
+              </div>
+              <span className="dial-sub">{dialSub}</span>
+            </div>
           </div>
-          <div className="tile">
-            <span className="tile-number">{groups.today.length}</span>
-            <span className="tile-label">Due today</span>
-          </div>
-          <div className="tile">
-            <span className="tile-number">{openCount}</span>
-            <span className="tile-label">Open tasks</span>
-          </div>
-        </div>
+          <p className="greet">
+            {greeting()}
+            {displayName ? `, ${displayName}` : ''}
+          </p>
+          <p className="muted">{todayLabel}</p>
+          {deviceZone !== activeZone() && (
+            <p className="hero-note">
+              Times follow your Settings timezone ({activeZone()}). This device is set to {deviceZone}.
+            </p>
+          )}
+        </section>
 
-        <form className="card add" onSubmit={addTask}>
-          <input
-            aria-label="New task"
-            placeholder="Add a task…"
-            value={newTitle}
-            onChange={(e) => setNewTitle(e.target.value)}
-          />
-          <input
-            aria-label="Due date and time (optional)"
-            type="datetime-local"
-            min="2000-01-01T00:00"
-            max="2100-12-31T23:59"
-            value={newDue}
-            onChange={(e) => setNewDue(e.target.value)}
-          />
-          <button className="btn" type="submit" disabled={saving || !newTitle.trim()}>
-            {saving ? 'Saving…' : 'Add'}
-          </button>
-        </form>
+        {nextTask && (
+          <div className="next-card">
+            <span className="next-label">NEXT UP</span>
+            <span className="next-title">{nextTask.title}</span>
+            {nextTask.due_at && (
+              <span className={groups.overdue.includes(nextTask) ? 'due overdue' : 'due'}>
+                {formatDue(nextTask.due_at)}
+              </span>
+            )}
+            <button className="btn" onClick={() => void toggleTask(nextTask)}>
+              Done
+            </button>
+          </div>
+        )}
+
+        <details className="card add-details">
+          <summary>Add a task</summary>
+          <form className="add" onSubmit={addTask}>
+            <input
+              aria-label="New task"
+              placeholder="What needs doing?"
+              value={newTitle}
+              onChange={(e) => setNewTitle(e.target.value)}
+            />
+            <input
+              aria-label="Due date and time (optional)"
+              type="datetime-local"
+              min="2000-01-01T00:00"
+              max="2100-12-31T23:59"
+              value={newDue}
+              onChange={(e) => setNewDue(e.target.value)}
+            />
+            <button className="btn" type="submit" disabled={saving || !newTitle.trim()}>
+              {saving ? 'Saving…' : 'Add'}
+            </button>
+          </form>
+        </details>
 
         {loading ? (
           <p className="muted">Loading your tasks…</p>
         ) : (
           <>
             <Section title="Overdue" tasks={groups.overdue} overdue onToggle={toggleTask} onDelete={deleteTask} />
-            <Section
-              title="Today"
-              tasks={groups.today}
-              emptyText="Nothing is due today."
-              onToggle={toggleTask}
-              onDelete={deleteTask}
-            />
+            <Section title="Today" tasks={groups.today} onToggle={toggleTask} onDelete={deleteTask} />
             <Section title="Upcoming" tasks={groups.upcoming} onToggle={toggleTask} onDelete={deleteTask} />
             <Section title="No date" tasks={groups.undated} onToggle={toggleTask} onDelete={deleteTask} />
-            <Section title="Done recently" tasks={groups.done} onToggle={toggleTask} onDelete={deleteTask} />
+            {groups.done.length > 0 && (
+              <details className="fold">
+                <summary>Done recently ({groups.done.length})</summary>
+                <Section title="" tasks={groups.done} onToggle={toggleTask} onDelete={deleteTask} />
+              </details>
+            )}
           </>
         )}
 
@@ -598,10 +628,6 @@ function Dashboard({ email }: { email: string }) {
         <Email onTaskAdded={() => void load()} />
       </div>
 
-      <div hidden={tab !== 'reminders'}>
-        <Reminders version={activityVersion} />
-      </div>
-
       <div hidden={tab !== 'more'}>
         <div className="subnav" role="tablist" aria-label="More">
           {MORE_TABS.map((t) => (
@@ -615,6 +641,9 @@ function Dashboard({ email }: { email: string }) {
               {t.label}
             </button>
           ))}
+        </div>
+        <div hidden={moreTab !== 'reminders'}>
+          <Reminders version={activityVersion} />
         </div>
         <div hidden={moreTab !== 'memory'}>
           <Memory version={activityVersion} />
@@ -637,6 +666,7 @@ function Dashboard({ email }: { email: string }) {
         </div>
         <div hidden={moreTab !== 'settings'}>
           <Settings
+            email={email}
             onSaved={() => {
               void loadName()
               setActivityVersion((v) => v + 1)
@@ -648,26 +678,16 @@ function Dashboard({ email }: { email: string }) {
         </div>
       </div>
 
-      <button
-        className="fab"
-        onClick={() => window.dispatchEvent(new Event('myla:voice-open'))}
-        aria-label="Talk to Myla"
-      >
-        <MylaMark size={54} />
-      </button>
-
       <nav className="tabbar" aria-label="Main">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            className={t.id === tab ? 'tab current' : 'tab'}
-            onClick={() => setTab(t.id)}
-            aria-current={t.id === tab ? 'page' : undefined}
-          >
-            <TabIcon tab={t.id} />
-            <span>{t.label}</span>
-          </button>
-        ))}
+        {TABS.slice(0, 2).map(tabButton)}
+        <button
+          className="mic-btn"
+          onClick={() => window.dispatchEvent(new Event('myla:voice-open'))}
+          aria-label="Talk to Myla"
+        >
+          <MylaMark size={44} />
+        </button>
+        {TABS.slice(2).map(tabButton)}
       </nav>
     </main>
   )
@@ -802,7 +822,7 @@ function Section({ title, tasks, emptyText, overdue, onToggle, onDelete }: Secti
   if (tasks.length === 0 && !emptyText) return null
   return (
     <section className="section">
-      <h2>{title}</h2>
+      {title && <h2>{title}</h2>}
       {tasks.length === 0 ? (
         <p className="muted">{emptyText}</p>
       ) : (
@@ -856,16 +876,16 @@ function MylaMark({ size = 32 }: { size?: number }) {
       <defs>
         <radialGradient id="mm-core" cx="0.5" cy="0.5" r="0.5">
           <stop offset="0" stopColor="#ffffff" />
-          <stop offset="0.45" stopColor="#a5f3fc" />
-          <stop offset="1" stopColor="#22d3ee" />
+          <stop offset="0.45" stopColor="#DCE8FF" />
+          <stop offset="1" stopColor="#8FB8FF" />
         </radialGradient>
       </defs>
-      <circle cx="32" cy="32" r="30" fill="#050b16" />
-      <circle cx="32" cy="32" r="29" fill="none" stroke="#22d3ee" strokeWidth="1.6" opacity="0.9" />
-      <circle cx="32" cy="32" r="22" fill="none" stroke="#38bdf8" strokeWidth="1.6" strokeDasharray="5 4" opacity="0.8" />
-      <circle cx="32" cy="32" r="14" fill="none" stroke="#22d3ee" strokeWidth="1.2" opacity="0.5" />
+      <circle cx="32" cy="32" r="30" fill="#070B14" />
+      <circle cx="32" cy="32" r="29" fill="none" stroke="#8FB8FF" strokeWidth="1.6" opacity="0.9" />
+      <circle cx="32" cy="32" r="22" fill="none" stroke="#6EA0F0" strokeWidth="1.6" strokeDasharray="5 4" opacity="0.8" />
+      <circle cx="32" cy="32" r="14" fill="none" stroke="#8FB8FF" strokeWidth="1.2" opacity="0.5" />
       <circle cx="32" cy="32" r="8" fill="url(#mm-core)" />
-      <g stroke="#67e8f9" strokeWidth="1.8" strokeLinecap="round">
+      <g stroke="#BCD4FF" strokeWidth="1.8" strokeLinecap="round">
         <line x1="32" y1="1" x2="32" y2="6" />
         <line x1="32" y1="58" x2="32" y2="63" />
         <line x1="1" y1="32" x2="6" y2="32" />
@@ -882,13 +902,13 @@ function OrbStage({ phase }: { phase: string }) {
     <svg className={`orbstage phase-${phase}`} viewBox="0 0 300 300" aria-hidden="true">
       <defs>
         <radialGradient id="os-glow" cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0" stopColor="#22d3ee" stopOpacity="0.5" />
-          <stop offset="1" stopColor="#22d3ee" stopOpacity="0" />
+          <stop offset="0" stopColor="#8FB8FF" stopOpacity="0.5" />
+          <stop offset="1" stopColor="#8FB8FF" stopOpacity="0" />
         </radialGradient>
         <radialGradient id="os-core" cx="0.5" cy="0.5" r="0.5">
           <stop offset="0" stopColor="#ffffff" />
-          <stop offset="0.4" stopColor="#a5f3fc" />
-          <stop offset="1" stopColor="#0891b2" />
+          <stop offset="0.4" stopColor="#DCE8FF" />
+          <stop offset="1" stopColor="#3E6FB8" />
         </radialGradient>
       </defs>
       <circle className="glow" cx="150" cy="150" r="146" fill="url(#os-glow)" />
@@ -1934,7 +1954,17 @@ function Chat({ onActivity }: { onActivity: () => void }) {
   return (
     <>
     <section className="section">
-      <h2>Talk to Myla</h2>
+      <div className="page-head">
+        <h2>Chat</h2>
+        <span className="email-actions">
+          <button type="button" className="btn ghost small" disabled={sending} onClick={startNew}>
+            New
+          </button>
+          <button type="button" className="btn ghost small" onClick={() => setShowChats((v) => !v)}>
+            {showChats ? 'Hide history' : `History (${chats.length})`}
+          </button>
+        </span>
+      </div>
       <div className="card chat">
         <div className="chat-list" ref={listRef}>
           {!ready ? (
@@ -2006,19 +2036,6 @@ function Chat({ onActivity }: { onActivity: () => void }) {
           >
             Summarize my day
           </button>
-          <button type="button" className="btn small" disabled={!voiceSupported} onClick={openVoiceMode}>
-            Voice mode
-          </button>
-          <button type="button" className="btn ghost small" disabled={sending} onClick={startNew}>
-            New chat
-          </button>
-          <button
-            type="button"
-            className="btn ghost small"
-            onClick={() => setShowChats((v) => !v)}
-          >
-            {showChats ? 'Hide past chats' : `Past chats (${chats.length})`}
-          </button>
         </div>
         {showChats && (
           <ul className="list chats">
@@ -2048,6 +2065,33 @@ function Chat({ onActivity }: { onActivity: () => void }) {
             )}
           </ul>
         )}
+        <form className="chat-form" onSubmit={send}>
+          <input
+            aria-label="Message Myla"
+            placeholder="Message Myla…"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            disabled={sending}
+          />
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={!voiceSupported}
+            onClick={openVoiceMode}
+            aria-label="Talk to Myla"
+          >
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3" />
+              <path d="M5 11a7 7 0 0 0 14 0" />
+              <path d="M12 18v3" />
+            </svg>
+          </button>
+          <button className="btn" type="submit" disabled={sending || !draft.trim()}>
+            Send
+          </button>
+        </form>
+        <details className="advanced">
+          <summary className="small">Voice options</summary>
         <div
           className={`voice${listening ? ' is-listening' : ''}${speaking ? ' is-speaking' : ''}${sending && !listening ? ' is-thinking' : ''}`}
         >
@@ -2106,18 +2150,6 @@ function Chat({ onActivity }: { onActivity: () => void }) {
             </div>
           )}
         </div>
-        <form className="chat-form" onSubmit={send}>
-          <input
-            aria-label="Message Myla"
-            placeholder="Message Myla…"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            disabled={sending}
-          />
-          <button className="btn" type="submit" disabled={sending || !draft.trim()}>
-            Send
-          </button>
-        </form>
         <div className="voice-options">
           <label className="inline">
             I speak
@@ -2196,6 +2228,7 @@ function Chat({ onActivity }: { onActivity: () => void }) {
           )}
         </div>
         
+        </details>
       </div>
       <details className="advanced">
         <summary className="small">Details</summary>
@@ -2611,7 +2644,7 @@ function timezoneOptions(current: string): string[] {
 
 // Quiet hours, summary time, nudge limit and per-feature switches.
 // They are stored now. Nothing uses them yet: they apply once your phone delivers alerts.
-function Settings({ onSaved }: { onSaved: () => void }) {
+function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
   const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
   const [displayName, setDisplayName] = useState('')
   const [morning, setMorning] = useState('')
@@ -2755,6 +2788,10 @@ function Settings({ onSaved }: { onSaved: () => void }) {
         {notice && <p className="muted small">{notice}</p>}
         <button className="btn" type="submit" disabled={saving}>
           {saving ? 'Saving…' : 'Save settings'}
+        </button>
+        <p className="muted small">Signed in as {email}</p>
+        <button className="btn ghost" type="button" onClick={() => void supabase.auth.signOut()}>
+          Sign out
         </button>
         <details className="advanced">
           <summary className="small">About and privacy</summary>
