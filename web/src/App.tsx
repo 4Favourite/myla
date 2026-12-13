@@ -10,12 +10,15 @@ import {
   deviceApps,
   deviceAvailable,
   deviceBackgroundAllowed,
+  deviceBatteryExempt,
   deviceFinishOverlay,
   deviceIsOverlay,
   deviceOpenAccessibility,
   deviceOpenAppPermissions,
+  deviceOpenMyla,
   deviceOpenOverlaySettings,
   deviceRequestAdmin,
+  deviceRequestBattery,
   deviceScreenshotsAllowed,
   listenForDelivery,
   nativeSpeak,
@@ -37,7 +40,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9j'
+const WEB_VERSION = '9k'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -1111,6 +1114,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
   const listRef = useRef<HTMLDivElement>(null)
   const sendTextRef = useRef<(text: string, mode?: 'text' | 'voice') => Promise<void>>(sendText)
   const canActRef = useRef(false)
+  const phoneBusyRef = useRef(false)
   useEffect(() => {
     if (isNative) void deviceAvailable().then((ok) => (canActRef.current = ok))
   }, [])
@@ -1637,9 +1641,10 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       if (voiceActiveRef.current) {
         pauseVoice()
         cancelListening()
-        stopSpeaking()
+        // While a phone action is running Myla finishes what she was saying.
+        if (!phoneBusyRef.current) stopSpeaking()
       }
-      if (overlayMode) void deviceFinishOverlay()
+      if (overlayMode && !phoneBusyRef.current) void deviceFinishOverlay()
     }
   })
   // In the see-through panel, open the voice screen as soon as Myla is ready.
@@ -1778,6 +1783,8 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
   // happened so the activity log is true, and show the real outcome.
   async function performDeviceRequests(requests: DeviceRequest[], messageId: string) {
     const musicPackage = readSetting('myla.musicApp') ?? ''
+    phoneBusyRef.current = true
+    window.setTimeout(() => (phoneBusyRef.current = false), 120000)
     const phoneActions: ChatAction[] = []
     const failures: string[] = []
     for (const request of requests) {
@@ -1883,6 +1890,70 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
             : 'Ready'
   const chips = suggestions.length > 0 ? suggestions : DEFAULT_SUGGESTIONS
   const sessionMessages = messages.slice(voiceStartRef.current)
+
+  // From the pill: a screenshot of the page behind it, without asking the AI.
+  function quickScreenshot() {
+    phoneBusyRef.current = true
+    window.setTimeout(() => (phoneBusyRef.current = false), 120000)
+    pauseVoice()
+    cancelListening()
+    void runDeviceAction('take_screenshot', { apps: [], delay_seconds: 2 }, '').then((result) => {
+      if (!result.ok) setError(result.detail)
+    })
+  }
+
+  const voicePill = (
+    <>
+      <div className="vs-backdrop vs-clear" onClick={closeVoiceMode} />
+      <div className={`pill-wrap phase-${phase}`}>
+        {(phase === 'thinking' || phase === 'speaking' || (phase === 'listening' && heard) || error) && (
+          <div className="pill-caption">
+            {error ? error : caption}
+            {lastAssistant?.confirmations && lastAssistant.confirmations.length > 0 && (
+              <div className="vs-confirm">
+                {lastAssistant.confirmations.map((c) => (
+                  <div key={c.id} className="vs-confirm-item">
+                    <span>{c.description}?</span>
+                    <button className="vs-chip" disabled={sending} onClick={() => void answerConfirmation(lastAssistant.id, c.id, 'approve')}>
+                      Confirm
+                    </button>
+                    <button className="vs-chip" disabled={sending} onClick={() => void answerConfirmation(lastAssistant.id, c.id, 'cancel')}>
+                      Cancel
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {phase !== 'thinking' && phase !== 'speaking' && (
+          <div className="pill-chips">
+            <button className="pill-chip" onClick={quickScreenshot}>
+              Screenshot this
+            </button>
+            {suggestions.slice(0, 2).map((chip) => (
+              <button key={chip} className="pill-chip" disabled={sending} onClick={() => chooseSuggestion(chip)}>
+                {chip}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="pill">
+          <button className="pill-plus" onClick={() => void deviceOpenMyla()} aria-label="Open the full Myla app">
+            +
+          </button>
+          <button className="pill-wave" onClick={orbTap} aria-label={voicePaused ? 'Continue' : 'Voice'}>
+            {Array.from({ length: 26 }, (_, i) => (
+              <span key={i} style={{ animationDelay: `${(i % 7) * -120}ms` }} />
+            ))}
+          </button>
+          <button className="pill-orb" onClick={orbTap} aria-label={voicePaused ? 'Continue' : 'Voice'}>
+            <MylaMark size={46} />
+          </button>
+        </div>
+      </div>
+    </>
+  )
 
   const voiceScreen = (
     <>
@@ -2273,7 +2344,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       </p>
       </details>
     </section>
-    {voiceActive && createPortal(voiceScreen, document.body)}
+    {voiceActive && createPortal(overlayMode ? voicePill : voiceScreen, document.body)}
     </>
   )
 }
@@ -2863,6 +2934,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
   const [lockAllowed, setLockAllowed] = useState(false)
   const [shotAllowed, setShotAllowed] = useState(false)
   const [overlayAllowed, setOverlayAllowed] = useState(false)
+  const [batteryOk, setBatteryOk] = useState(false)
   const [apps, setApps] = useState<DeviceApp[]>([])
   const [musicPackage, setMusicPackage] = useState(() => readSetting('myla.musicApp') ?? '')
   const [blockedApps, setBlockedApps] = useState(() => readSetting('myla.blockedApps') ?? '')
@@ -2875,6 +2947,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
       setLockAllowed(await deviceAdminActive())
       setShotAllowed(await deviceScreenshotsAllowed())
       setOverlayAllowed(await deviceBackgroundAllowed())
+      setBatteryOk(await deviceBatteryExempt())
       setApps(await deviceApps())
     }
   }, [])
@@ -3035,6 +3108,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
           {actionsReady && <span>Locking the screen: {lockAllowed ? 'allowed' : 'not allowed yet'}</span>}
           {actionsReady && <span>Screenshots: {shotAllowed ? 'allowed' : 'not allowed yet'}</span>}
           {actionsReady && <span>Opening apps from the background: {overlayAllowed ? 'allowed' : 'not allowed yet'}</span>}
+          {actionsReady && <span>Kept running in the background: {batteryOk ? 'yes' : 'not yet'}</span>}
         </div>
         {actionsReady && !lockAllowed && (
           <>
@@ -3044,6 +3118,21 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
               </button>
             </div>
           </>
+        )}
+        {actionsReady && !batteryOk && (
+          <div className="quick">
+            <button
+              className="btn small"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  await deviceRequestBattery()
+                }, 'Tap Allow so Android does not stop Myla (this also keeps the screenshot permission on).')
+              }
+            >
+              Keep Myla running
+            </button>
+          </div>
         )}
         {actionsReady && (
           <div className="quick">

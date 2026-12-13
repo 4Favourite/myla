@@ -11,8 +11,11 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Handler;
+import android.os.PowerManager;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.provider.Settings;
 import android.widget.Toast;
 import com.getcapacitor.JSArray;
@@ -421,11 +424,65 @@ public class MylaDevicePlugin extends Plugin {
 
   // ---- Screenshots (through the accessibility service, which can only ask for a screenshot) ----
 
+  // True when the Accessibility switch for Myla is on in Android's settings. (The service can be
+  // on but not yet started after the app restarts; Android starts it again by itself.)
+  private boolean accessibilitySwitchOn() {
+    try {
+      String enabled = Settings.Secure.getString(getContext().getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+      if (enabled == null) return false;
+      String mine = getContext().getPackageName() + "/" + MylaAccessibilityService.class.getName();
+      String shortForm = getContext().getPackageName() + "/." + MylaAccessibilityService.class.getSimpleName();
+      return enabled.contains(mine) || enabled.contains(shortForm);
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
   @PluginMethod
   public void screenshotStatus(PluginCall call) {
     JSObject result = new JSObject();
-    result.put("enabled", MylaAccessibilityService.instance != null);
+    result.put("enabled", MylaAccessibilityService.instance != null || accessibilitySwitchOn());
+    result.put("running", MylaAccessibilityService.instance != null);
     call.resolve(result);
+  }
+
+  // Keeps Android from stopping Myla in the background (which also switches services off).
+  @PluginMethod
+  public void batteryStatus(PluginCall call) {
+    PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+    JSObject result = new JSObject();
+    result.put("exempt", pm != null && pm.isIgnoringBatteryOptimizations(getContext().getPackageName()));
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void requestBatteryExemption(PluginCall call) {
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getContext().getPackageName()));
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+    }
+    call.resolve(result);
+  }
+
+  // The "+" in the panel: continue in the full Myla app.
+  @PluginMethod
+  public void openMyla(PluginCall call) {
+    Context appContext = getContext().getApplicationContext();
+    Intent intent = new Intent(appContext, MainActivity.class);
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    try {
+      appContext.startActivity(intent);
+    } catch (Exception ignored) {
+      // nothing to do
+    }
+    Activity activity = getActivity();
+    if (activity instanceof OverlayActivity) activity.finish();
+    call.resolve();
   }
 
   @PluginMethod
@@ -442,7 +499,87 @@ public class MylaDevicePlugin extends Plugin {
     call.resolve(result);
   }
 
-  private void reportCapture(final Context appContext, String label, boolean ok, String reason) {
+  // Speaks with Android's own voice, so it works even when Myla's window is gone.
+  private void speakAloud(final Context ctx, final String text) {
+    final TextToSpeech[] holder = new TextToSpeech[1];
+    holder[0] = new TextToSpeech(ctx, new TextToSpeech.OnInitListener() {
+      @Override
+      public void onInit(int status) {
+        final TextToSpeech engine = holder[0];
+        if (status != TextToSpeech.SUCCESS || engine == null) return;
+        engine.setLanguage(Locale.getDefault());
+        engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+          @Override
+          public void onStart(String utteranceId) {}
+
+          @Override
+          public void onDone(String utteranceId) {
+            engine.shutdown();
+          }
+
+          @Override
+          public void onError(String utteranceId) {
+            engine.shutdown();
+          }
+        });
+        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "myla-screenshots");
+      }
+    });
+  }
+
+  private static class Sequence {
+    int remaining;
+    boolean returnToMyla;
+    final List<String> done = new ArrayList<>();
+    final List<String> failed = new ArrayList<>();
+    Activity origin;
+  }
+
+  // When every capture has been reported: say how it went, and bring Myla back if apps were opened.
+  private void finishSequence(final Context appContext, final Sequence seq) {
+    String text;
+    if (seq.failed.isEmpty()) {
+      text = seq.done.size() == 1 ? "Done. I took the screenshot." : "Done. I took " + seq.done.size() + " screenshots. They are in your gallery.";
+    } else if (seq.done.isEmpty()) {
+      text = "Sorry, I could not take the screenshot of " + join(seq.failed) + ".";
+    } else {
+      text = "I took the screenshot of " + join(seq.done) + ", but not of " + join(seq.failed) + ".";
+    }
+    speakAloud(appContext, text);
+    if (seq.returnToMyla) {
+      Intent back = new Intent(appContext, MainActivity.class);
+      back.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+      try {
+        appContext.startActivity(back);
+      } catch (Exception ignored) {
+        // Android may refuse without the display-over-other-apps permission
+      }
+      if (seq.origin instanceof OverlayActivity && !seq.origin.isFinishing()) seq.origin.finish();
+    }
+  }
+
+  private String join(List<String> items) {
+    StringBuilder out = new StringBuilder();
+    for (int i = 0; i < items.size(); i++) {
+      if (i > 0) out.append(i == items.size() - 1 ? " and " : ", ");
+      out.append(items.get(i));
+    }
+    return out.toString();
+  }
+
+  private void reportCapture(final Context appContext, final Sequence seq, final String label, boolean ok, String reason) {
+    if (ok) seq.done.add(label);
+    else seq.failed.add(label);
+    seq.remaining--;
+    if (seq.remaining <= 0) {
+      new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+        @Override
+        public void run() {
+          finishSequence(appContext, seq);
+        }
+      }, 1200);
+    }
+
     JSObject event = new JSObject();
     event.put("label", label);
     event.put("ok", ok);
@@ -458,6 +595,7 @@ public class MylaDevicePlugin extends Plugin {
   private void scheduleCapture(
     final Handler handler,
     final Context appContext,
+    final Sequence seq,
     long at,
     final String label,
     final String targetPackage,
@@ -469,19 +607,19 @@ public class MylaDevicePlugin extends Plugin {
         public void run() {
           final MylaAccessibilityService service = MylaAccessibilityService.instance;
           if (service == null) {
-            reportCapture(appContext, label, false, "Screenshots were switched off.");
+            reportCapture(appContext, seq, label, false, "Screenshots were switched off.");
             return;
           }
           if (targetPackage.isEmpty()) {
-            reportCapture(appContext, label, service.screenshot(), "Android did not accept the screenshot request.");
+            reportCapture(appContext, seq, label, service.screenshot(), "Android did not accept the screenshot request.");
             return;
           }
           if (!opened[0]) {
-            reportCapture(appContext, label, false, "Android did not let me open it. Allow Myla to display over other apps and, on Xiaomi, to display pop-up windows in the background (More, Phone).");
+            reportCapture(appContext, seq, label, false, "Android did not let me open it. Allow Myla to display over other apps and, on Xiaomi, to display pop-up windows in the background (More, Phone).");
             return;
           }
           if (targetPackage.equals(MylaAccessibilityService.frontApp)) {
-            reportCapture(appContext, label, service.screenshot(), "Android did not accept the screenshot request.");
+            reportCapture(appContext, seq, label, service.screenshot(), "Android did not accept the screenshot request.");
             return;
           }
           handler.postDelayed(
@@ -490,9 +628,9 @@ public class MylaDevicePlugin extends Plugin {
               public void run() {
                 MylaAccessibilityService again = MylaAccessibilityService.instance;
                 if (again != null && targetPackage.equals(MylaAccessibilityService.frontApp)) {
-                  reportCapture(appContext, label, again.screenshot(), "Android did not accept the screenshot request.");
+                  reportCapture(appContext, seq, label, again.screenshot(), "Android did not accept the screenshot request.");
                 } else {
-                  reportCapture(appContext, label, false, "It did not come to the front, so I did not capture the wrong screen. Allow Myla to display over other apps and, on Xiaomi, to display pop-up windows in the background (More, Phone).");
+                  reportCapture(appContext, seq, label, false, "It did not come to the front, so I did not capture the wrong screen. Allow Myla to display over other apps and, on Xiaomi, to display pop-up windows in the background (More, Phone).");
                 }
               }
             },
@@ -546,17 +684,27 @@ public class MylaDevicePlugin extends Plugin {
     final Context appContext = getContext().getApplicationContext();
     final PackageManager pm = appContext.getPackageManager();
     Handler handler = new Handler(Looper.getMainLooper());
+    final Sequence seq = new Sequence();
+    seq.origin = getActivity();
+    seq.returnToMyla = !targets.isEmpty();
+    seq.remaining = targets.isEmpty() ? 1 : targets.size();
     long at = 0;
     if (targets.isEmpty()) {
-      // The screen behind Myla: step aside first, then capture.
-      Activity activity = getActivity();
+      // The screen behind Myla: step aside a moment before the capture, so her short reply
+      // can still be spoken, then capture.
+      final Activity activity = seq.origin;
       if (activity instanceof OverlayActivity) {
-        activity.finish();
+        handler.postDelayed(new Runnable() {
+          @Override
+          public void run() {
+            if (!activity.isFinishing()) activity.finish();
+          }
+        }, Math.max(500, delay - 900));
       } else if (activity != null) {
         activity.moveTaskToBack(true);
       }
       at = delay;
-      scheduleCapture(handler, appContext, at, "the screen you were on", "", new boolean[] { true });
+      scheduleCapture(handler, appContext, seq, at, "the screen you were on", "", new boolean[] { true });
       result.put("count", 1);
     } else {
       for (final AppEntry app : targets) {
@@ -579,7 +727,7 @@ public class MylaDevicePlugin extends Plugin {
           at
         );
         at += delay;
-        scheduleCapture(handler, appContext, at, app.label, app.packageName, opened);
+        scheduleCapture(handler, appContext, seq, at, app.label, app.packageName, opened);
         at += 1500;
       }
       result.put("count", targets.size());

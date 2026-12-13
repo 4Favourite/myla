@@ -492,6 +492,9 @@ interface MylaDevicePlugin {
   openAdminSettings(): Promise<{ opened: boolean }>
   screenshotStatus(): Promise<{ enabled: boolean }>
   isOverlay(): Promise<{ overlay: boolean }>
+  batteryStatus(): Promise<{ exempt: boolean }>
+  requestBatteryExemption(): Promise<{ opened: boolean }>
+  openMyla(): Promise<void>
   finishOverlay(): Promise<void>
   backgroundStatus(): Promise<{ overlay: boolean }>
   openOverlaySettings(): Promise<{ opened: boolean }>
@@ -568,6 +571,32 @@ export async function deviceRequestAdmin(): Promise<{ opened: boolean; detail: s
       : { opened: false, detail: result.reason ?? 'Android would not open the screen.' }
   } catch (caught) {
     return { opened: false, detail: caught instanceof Error ? caught.message : 'Android would not open the screen.' }
+  }
+}
+
+// Whether Android is allowed to stop Myla in the background (it also switches services off).
+export async function deviceBatteryExempt(): Promise<boolean> {
+  try {
+    return (await MylaDevice.batteryStatus()).exempt
+  } catch {
+    return false
+  }
+}
+
+export async function deviceRequestBattery(): Promise<boolean> {
+  try {
+    return (await MylaDevice.requestBatteryExemption()).opened
+  } catch {
+    return false
+  }
+}
+
+// From the see-through panel: continue in the full Myla app.
+export async function deviceOpenMyla(): Promise<void> {
+  try {
+    await MylaDevice.openMyla()
+  } catch {
+    // not available
   }
 }
 

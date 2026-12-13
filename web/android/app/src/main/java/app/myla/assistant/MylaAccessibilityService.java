@@ -24,8 +24,12 @@ public class MylaAccessibilityService extends AccessibilityService {
 
   @Override
   public void onAccessibilityEvent(AccessibilityEvent event) {
-    if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.getPackageName() != null) {
-      frontApp = event.getPackageName().toString();
+    try {
+      if (event != null && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.getPackageName() != null) {
+        frontApp = event.getPackageName().toString();
+      }
+    } catch (Exception ignored) {
+      // an event must never be able to stop this service
     }
   }
 
