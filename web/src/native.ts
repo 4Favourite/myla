@@ -492,6 +492,13 @@ interface MylaDevicePlugin {
   openAdminSettings(): Promise<{ opened: boolean }>
   screenshotStatus(): Promise<{ enabled: boolean }>
   isOverlay(): Promise<{ overlay: boolean }>
+  screenContext(): Promise<{ available: boolean; app: string; text: string }>
+  callStatus(): Promise<{ calls: boolean; contacts: boolean }>
+  requestCallPermissions(): Promise<{ calls: boolean; contacts: boolean }>
+  findContacts(options: { name: string }): Promise<{ matches: { name: string; number: string }[]; denied?: boolean }>
+  placeCall(options: { number: string }): Promise<{ started: boolean; reason?: string }>
+  openWhatsAppChat(options: { number: string; text: string }): Promise<{ opened: boolean; reason?: string }>
+  openAssistantSettings(): Promise<{ opened: boolean }>
   batteryStatus(): Promise<{ exempt: boolean }>
   requestBatteryExemption(): Promise<{ opened: boolean }>
   openMyla(): Promise<void>
@@ -571,6 +578,76 @@ export async function deviceRequestAdmin(): Promise<{ opened: boolean; detail: s
       : { opened: false, detail: result.reason ?? 'Android would not open the screen.' }
   } catch (caught) {
     return { opened: false, detail: caught instanceof Error ? caught.message : 'Android would not open the screen.' }
+  }
+}
+
+// The text on the screen when Myla was called with the power button (if Android passed it on).
+export async function deviceScreenContext(): Promise<{ available: boolean; app: string; text: string }> {
+  try {
+    return await MylaDevice.screenContext()
+  } catch {
+    return { available: false, app: '', text: '' }
+  }
+}
+
+export async function deviceOpenAssistantSettings(): Promise<boolean> {
+  try {
+    return (await MylaDevice.openAssistantSettings()).opened
+  } catch {
+    return false
+  }
+}
+
+// "0801 234 5678" becomes "+2348012345678" (the country code is only used for numbers that start with 0).
+export function toInternational(raw: string, countryCode: string): string {
+  const trimmed = raw.trim()
+  const digits = trimmed.replace(/[^0-9]/g, '')
+  if (trimmed.startsWith('+')) return `+${digits}`
+  if (digits.startsWith('00')) return `+${digits.slice(2)}`
+  if (digits.startsWith('0')) return `+${countryCode}${digits.slice(1)}`
+  return digits.length >= 11 ? `+${digits}` : `+${countryCode}${digits}`
+}
+
+// Finds who to call or message: a number as given, or a contact by name.
+export async function resolveContact(
+  who: string,
+  countryCode: string,
+  needCalls: boolean,
+): Promise<{ name: string; number: string } | { error: string }> {
+  const raw = who.trim()
+  if (/^[+\d][\d\s().-]{5,}$/.test(raw)) return { name: raw, number: toInternational(raw, countryCode) }
+  try {
+    let status = await MylaDevice.callStatus()
+    if (!status.contacts || (needCalls && !status.calls)) status = await MylaDevice.requestCallPermissions()
+    if (!status.contacts) return { error: 'Myla is not allowed to read your contacts. Allow it when Android asks, or give me the number.' }
+    if (needCalls && !status.calls) return { error: 'Myla is not allowed to make calls. Allow it when Android asks.' }
+    const found = await MylaDevice.findContacts({ name: raw })
+    if (found.matches.length === 0) return { error: `I could not find a contact called "${raw}".` }
+    const names = Array.from(new Set(found.matches.map((m) => m.name.toLowerCase())))
+    const exact = found.matches.find((m) => m.name.toLowerCase() === raw.toLowerCase())
+    if (names.length > 1 && !exact) {
+      return { error: `I found more than one: ${found.matches.map((m) => m.name).join(', ')}. Say the full name.` }
+    }
+    const pick = exact ?? found.matches[0]
+    return { name: pick.name, number: toInternational(pick.number, countryCode) }
+  } catch (caught) {
+    return { error: caught instanceof Error ? caught.message : 'Could not look up the contact.' }
+  }
+}
+
+export async function devicePlaceCall(number: string): Promise<{ started: boolean; reason?: string }> {
+  try {
+    return await MylaDevice.placeCall({ number })
+  } catch (caught) {
+    return { started: false, reason: caught instanceof Error ? caught.message : 'Could not start the call.' }
+  }
+}
+
+export async function deviceOpenWhatsApp(number: string, text: string): Promise<{ opened: boolean; reason?: string }> {
+  try {
+    return await MylaDevice.openWhatsAppChat({ number, text })
+  } catch (caught) {
+    return { opened: false, reason: caught instanceof Error ? caught.message : 'Could not open WhatsApp.' }
   }
 }
 

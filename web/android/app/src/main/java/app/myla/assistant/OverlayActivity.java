@@ -1,8 +1,10 @@
 package app.myla.assistant;
 
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.view.View;
+import android.view.WindowManager;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -20,7 +22,12 @@ public class OverlayActivity extends BridgeActivity {
     if (getBridge() != null && getBridge().getWebView() != null) {
       getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
     }
+    // The app's own theme is applied after this window opens, so make everything see-through again.
+    getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+    getWindow().getDecorView().setBackgroundColor(Color.TRANSPARENT);
+    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
     final View content = findViewById(android.R.id.content);
+    content.setBackgroundColor(Color.TRANSPARENT);
     ViewCompat.setOnApplyWindowInsetsListener(
       content,
       (view, insets) -> {

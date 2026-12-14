@@ -1,5 +1,6 @@
 package app.myla.assistant;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.SearchManager;
 import android.app.admin.DevicePolicyManager;
@@ -9,10 +10,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.os.Looper;
+import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
@@ -22,8 +25,11 @@ import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -35,7 +41,13 @@ import java.util.Set;
 // Myla's phone actions: open an app, ask a music app to play something, lock the screen.
 // Every method answers honestly with what really happened.
 // Banking, payment and other financial apps are never opened (see BLOCKED_* below).
-@CapacitorPlugin(name = "MylaDevice")
+@CapacitorPlugin(
+  name = "MylaDevice",
+  permissions = {
+    @Permission(alias = "calls", strings = { Manifest.permission.CALL_PHONE }),
+    @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS })
+  }
+)
 public class MylaDevicePlugin extends Plugin {
 
   // Apps whose name or package contains any of these are never opened.
@@ -85,13 +97,19 @@ public class MylaDevicePlugin extends Plugin {
     return out;
   }
 
-  private boolean textIsBlocked(String text, List<String> extra) {
+  static boolean looksFinancial(String text) {
     String t = text.toLowerCase(Locale.ROOT);
     for (String word : BLOCKED_WORDS) if (t.contains(word)) return true;
     String[] parts = t.split("[^a-z0-9]+");
     for (String part : parts) {
       for (String whole : BLOCKED_WHOLE_WORDS) if (part.equals(whole)) return true;
     }
+    return false;
+  }
+
+  private boolean textIsBlocked(String text, List<String> extra) {
+    if (looksFinancial(text)) return true;
+    String t = text.toLowerCase(Locale.ROOT);
     for (String word : extra) if (t.contains(word)) return true;
     return false;
   }
@@ -422,6 +440,167 @@ public class MylaDevicePlugin extends Plugin {
     call.resolve(result);
   }
 
+  // Android's settings for the digital assistant (where "Use text from screen" is switched on).
+  @PluginMethod
+  public void openAssistantSettings(PluginCall call) {
+    JSObject result = new JSObject();
+    String[] actions = { Settings.ACTION_VOICE_INPUT_SETTINGS, Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS };
+    for (String action : actions) {
+      try {
+        Intent intent = new Intent(action);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(intent);
+        result.put("opened", true);
+        call.resolve(result);
+        return;
+      } catch (Exception ignored) {
+        // try the next screen
+      }
+    }
+    result.put("opened", false);
+    call.resolve(result);
+  }
+
+  // ---- What is on the screen (only if "Use text from screen" is on for Myla) ----
+
+  @PluginMethod
+  public void screenContext(PluginCall call) {
+    JSObject result = new JSObject();
+    boolean fresh = ScreenContext.at > 0 && System.currentTimeMillis() - ScreenContext.at < 3 * 60 * 1000;
+    boolean has = fresh && ScreenContext.text != null && !ScreenContext.text.isEmpty();
+    result.put("available", has);
+    result.put("app", has ? ScreenContext.appLabel(getContext()) : "");
+    result.put("text", has ? ScreenContext.text : "");
+    call.resolve(result);
+  }
+
+  // ---- Calls and WhatsApp drafts ----
+
+  @PluginMethod
+  public void callStatus(PluginCall call) {
+    JSObject result = new JSObject();
+    result.put("calls", getPermissionState("calls") == PermissionState.GRANTED);
+    result.put("contacts", getPermissionState("contacts") == PermissionState.GRANTED);
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void requestCallPermissions(PluginCall call) {
+    if (getPermissionState("calls") == PermissionState.GRANTED && getPermissionState("contacts") == PermissionState.GRANTED) {
+      callStatus(call);
+      return;
+    }
+    requestPermissionForAliases(new String[] { "calls", "contacts" }, call, "callPermissionsDone");
+  }
+
+  @PermissionCallback
+  private void callPermissionsDone(PluginCall call) {
+    callStatus(call);
+  }
+
+  private static String digitsOnly(String text) {
+    return text == null ? "" : text.replaceAll("[^0-9]", "");
+  }
+
+  @PluginMethod
+  public void findContacts(PluginCall call) {
+    JSObject result = new JSObject();
+    JSArray matches = new JSArray();
+    if (getPermissionState("contacts") != PermissionState.GRANTED) {
+      result.put("denied", true);
+      result.put("matches", matches);
+      call.resolve(result);
+      return;
+    }
+    String name = call.getString("name", "").trim();
+    if (!name.isEmpty()) {
+      Cursor cursor = null;
+      try {
+        cursor = getContext().getContentResolver().query(
+          ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+          new String[] { ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER },
+          ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+          new String[] { "%" + name + "%" },
+          null
+        );
+        Set<String> seen = new HashSet<>();
+        while (cursor != null && cursor.moveToNext() && matches.length() < 6) {
+          String display = cursor.getString(0);
+          String number = cursor.getString(1);
+          if (number == null || !seen.add(digitsOnly(number))) continue;
+          JSObject match = new JSObject();
+          match.put("name", display);
+          match.put("number", number);
+          matches.put(match);
+        }
+      } catch (Exception ignored) {
+        // return what was found
+      } finally {
+        if (cursor != null) cursor.close();
+      }
+    }
+    result.put("matches", matches);
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void placeCall(PluginCall call) {
+    String number = call.getString("number", "").trim();
+    JSObject result = new JSObject();
+    if (number.isEmpty()) {
+      result.put("started", false);
+      result.put("reason", "There was no number to call.");
+    } else if (getPermissionState("calls") != PermissionState.GRANTED) {
+      result.put("started", false);
+      result.put("reason", "Myla is not allowed to make calls yet.");
+    } else {
+      try {
+        Intent intent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(number)));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(intent);
+        result.put("started", true);
+      } catch (Exception e) {
+        result.put("started", false);
+        result.put("reason", "Android would not start the call: " + e.getMessage());
+      }
+    }
+    call.resolve(result);
+  }
+
+  // Opens a WhatsApp chat with the message typed in. The user presses send.
+  @PluginMethod
+  public void openWhatsAppChat(PluginCall call) {
+    String number = digitsOnly(call.getString("number", ""));
+    String text = call.getString("text", "");
+    JSObject result = new JSObject();
+    if (number.length() < 7) {
+      result.put("opened", false);
+      result.put("reason", "That does not look like a phone number.");
+      call.resolve(result);
+      return;
+    }
+    Uri uri = Uri.parse("https://wa.me/" + number + "?text=" + Uri.encode(text));
+    PackageManager pm = getContext().getPackageManager();
+    String[] packages = { "com.whatsapp", "com.whatsapp.w4b" };
+    for (String pkg : packages) {
+      if (pm.getLaunchIntentForPackage(pkg) == null) continue;
+      Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+      intent.setPackage(pkg);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      try {
+        getContext().startActivity(intent);
+        result.put("opened", true);
+        call.resolve(result);
+        return;
+      } catch (Exception ignored) {
+        // try the next one
+      }
+    }
+    result.put("opened", false);
+    result.put("reason", "WhatsApp is not installed on this phone, or Android would not open it.");
+    call.resolve(result);
+  }
+
   // ---- Screenshots (through the accessibility service, which can only ask for a screenshot) ----
 
   // True when the Accessibility switch for Myla is on in Android's settings. (The service can be
@@ -527,6 +706,9 @@ public class MylaDevicePlugin extends Plugin {
     });
   }
 
+  // One series at a time, and a short quiet time afterwards, so nothing is captured twice.
+  private static volatile long screenshotBusyUntil = 0;
+
   private static class Sequence {
     int remaining;
     boolean returnToMyla;
@@ -545,6 +727,7 @@ public class MylaDevicePlugin extends Plugin {
     } else {
       text = "I took the screenshot of " + join(seq.done) + ", but not of " + join(seq.failed) + ".";
     }
+    screenshotBusyUntil = System.currentTimeMillis() + 4000;
     speakAloud(appContext, text);
     if (seq.returnToMyla) {
       Intent back = new Intent(appContext, MainActivity.class);
@@ -654,6 +837,12 @@ public class MylaDevicePlugin extends Plugin {
       call.resolve(result);
       return;
     }
+    if (System.currentTimeMillis() < screenshotBusyUntil) {
+      result.put("scheduled", false);
+      result.put("reason", "A screenshot is already in progress.");
+      call.resolve(result);
+      return;
+    }
     List<String> extra = readList(call, "blocked");
     JSArray names = call.getArray("apps");
     Integer delayArg = call.getInt("delayMs", 3000);
@@ -684,6 +873,7 @@ public class MylaDevicePlugin extends Plugin {
     final Context appContext = getContext().getApplicationContext();
     final PackageManager pm = appContext.getPackageManager();
     Handler handler = new Handler(Looper.getMainLooper());
+    screenshotBusyUntil = System.currentTimeMillis() + (targets.isEmpty() ? delay + 3000 : targets.size() * (delay + 1500) + 12000);
     final Sequence seq = new Sequence();
     seq.origin = getActivity();
     seq.returnToMyla = !targets.isEmpty();

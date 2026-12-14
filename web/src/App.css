@@ -1251,7 +1251,7 @@ a {
 }
 
 .vs-line.assistant::before {
-  content: 'Myla: ';
+  content: var(--assistant-label, 'Myla: ');
   font-weight: 600;
 }
 

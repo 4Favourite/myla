@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { CSSProperties, FormEvent } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { createPortal } from 'react-dom'
 import { configError, supabase } from './lib/supabase'
@@ -15,6 +15,10 @@ import {
   deviceIsOverlay,
   deviceOpenAccessibility,
   deviceOpenAppPermissions,
+  deviceOpenAssistantSettings,
+  deviceOpenWhatsApp,
+  devicePlaceCall,
+  deviceScreenContext,
   deviceOpenMyla,
   deviceOpenOverlaySettings,
   deviceRequestAdmin,
@@ -26,6 +30,7 @@ import {
   nativeStopSpeaking,
   nativeVoices,
   onScreenshotDone,
+  resolveContact,
   openExactAlarmSettings,
   requestNotifications,
   runDeviceAction,
@@ -40,7 +45,7 @@ import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9k'
+const WEB_VERSION = '9m'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -341,6 +346,7 @@ function Dashboard({ email }: { email: string }) {
   const [moreTab, setMoreTab] = useState<MoreTab>('reminders')
   const online = useOnline()
   const [displayName, setDisplayName] = useState('')
+  const [assistantName, setAssistantName] = useState('Myla')
   const [zoneTick, setZoneTick] = useState(0)
 
   // The morning summary alert was tapped: show the Chat tab (Chat then asks for the summary).
@@ -354,6 +360,10 @@ function Dashboard({ email }: { email: string }) {
   // What you asked Myla to call you (a setting).
   const loadName = useCallback(async () => {
     const { data } = await supabase.from('settings').select('display_name, timezone').maybeSingle()
+    const named = await supabase.from('settings').select('assistant_name').maybeSingle()
+    if (!named.error && typeof named.data?.assistant_name === 'string' && named.data.assistant_name.trim()) {
+      setAssistantName(named.data.assistant_name.trim())
+    }
     setDisplayName(typeof data?.display_name === 'string' ? data.display_name : '')
     if (isNative && typeof data?.display_name === 'string') setSpeechVocabulary(data.display_name.split(/\s+/))
     setAppZone(typeof data?.timezone === 'string' ? data.timezone : '')
@@ -511,7 +521,7 @@ function Dashboard({ email }: { email: string }) {
       <header className="hud-top">
         <div className="hud-brand">
           <MylaMark size={28} />
-          <span className="hud-word">MYLA</span>
+          <span className="hud-word">{assistantName.toUpperCase()}</span>
         </div>
         <span className={online ? 'hud-link on' : 'hud-link'}>
           <i className="dot" /> {online ? 'Online' : 'Offline'}
@@ -1115,6 +1125,20 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
   const sendTextRef = useRef<(text: string, mode?: 'text' | 'voice') => Promise<void>>(sendText)
   const canActRef = useRef(false)
   const phoneBusyRef = useRef(false)
+  const [botName, setBotName] = useState('Myla')
+  const [pendingCall, setPendingCall] = useState<{ text: string } | null>(null)
+  const pendingCallRef = useRef<{ resolve: (ok: boolean) => void } | null>(null)
+  useEffect(() => {
+    void supabase
+      .from('settings')
+      .select('assistant_name')
+      .maybeSingle()
+      .then(({ data, error: nameError }) => {
+        if (!nameError && typeof data?.assistant_name === 'string' && data.assistant_name.trim()) {
+          setBotName(data.assistant_name.trim())
+        }
+      })
+  }, [])
   useEffect(() => {
     if (isNative) void deviceAvailable().then((ok) => (canActRef.current = ok))
   }, [])
@@ -1694,7 +1718,57 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     setDraft('')
   }
 
+  // A call is waiting for the user to say (or tap) confirm.
+  function askLocalConfirm(text: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => finish(false), 60000)
+      const finish = (ok: boolean) => {
+        window.clearTimeout(timer)
+        pendingCallRef.current = null
+        setPendingCall(null)
+        resolve(ok)
+      }
+      pendingCallRef.current = { resolve: finish }
+      setPendingCall({ text })
+      speak(`${text} Say confirm to go ahead.`)
+    })
+  }
+
+  async function handleCall(who: string): Promise<{ ok: boolean; detail: string }> {
+    const found = await resolveContact(who, readSetting('myla.countryCode') ?? '234', true)
+    if ('error' in found) return { ok: false, detail: found.error }
+    const label = found.name === found.number ? found.number : `${found.name} on ${found.number}`
+    const yes = await askLocalConfirm(`Call ${label}?`)
+    if (!yes) return { ok: false, detail: 'Call cancelled.' }
+    const result = await devicePlaceCall(found.number)
+    return result.started
+      ? { ok: true, detail: `Calling ${found.name}.` }
+      : { ok: false, detail: result.reason ?? 'Could not start the call.' }
+  }
+
+  async function handleWhatsApp(who: string, message: string): Promise<{ ok: boolean; detail: string }> {
+    const found = await resolveContact(who, readSetting('myla.countryCode') ?? '234', false)
+    if ('error' in found) return { ok: false, detail: found.error }
+    const result = await deviceOpenWhatsApp(found.number, message)
+    return result.opened
+      ? { ok: true, detail: `Opened the chat with ${found.name} with your message typed. Press send yourself.` }
+      : { ok: false, detail: result.reason ?? 'Could not open WhatsApp.' }
+  }
+
   async function sendText(text: string, mode: 'text' | 'voice' = 'text') {
+    // While a call waits, the word "confirm" (spoken or typed) goes ahead; cancel stops it.
+    const waiting = pendingCallRef.current
+    if (waiting) {
+      const said = text.trim().toLowerCase().replace(/[.!?,]+$/g, '')
+      if (/^(yes )?confirm(ed)?$/.test(said)) {
+        waiting.resolve(true)
+        return
+      }
+      if (/^(cancel|no|stop|never ?mind)$/.test(said)) {
+        waiting.resolve(false)
+        return
+      }
+    }
     if (!text || sending) return
     stopSpeaking()
     setSending(true)
@@ -1703,6 +1777,12 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     setMessages((current) => [...current, { id: pendingId, role: 'user', content: text }])
     setDraft('')
     try {
+      // From the floating bar, text from the screen is sent only when the question is about it.
+      let screenForRequest: { app: string; text: string } | undefined
+      if (overlayMode && /\b(screen|this|here|page|chat|message|post|read|summari[sz]e|reply|translate|explain|says?|written|showing|looking at)\b/i.test(text)) {
+        const onScreen = await deviceScreenContext()
+        if (onScreen.available) screenForRequest = { app: onScreen.app, text: onScreen.text.slice(0, 2500) }
+      }
       const { data, error: invokeError } = await supabase.functions.invoke('chat', {
         body: {
           message: text,
@@ -1710,6 +1790,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
           new: freshChatRef.current,
           client: localClientTime(),
           input_mode: mode,
+          screen: screenForRequest,
           spoken: voiceActiveRef.current,
           device: canActRef.current,
         },
@@ -1788,7 +1869,12 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     const phoneActions: ChatAction[] = []
     const failures: string[] = []
     for (const request of requests) {
-      const outcome = await runDeviceAction(request.action, request.args, musicPackage)
+      const outcome =
+        request.action === 'make_call'
+          ? await handleCall(String(request.args.who ?? ''))
+          : request.action === 'whatsapp_message'
+            ? await handleWhatsApp(String(request.args.who ?? ''), String(request.args.message ?? ''))
+            : await runDeviceAction(request.action, request.args, musicPackage)
       phoneActions.push({ label: 'On your phone', status: outcome.ok ? 'succeeded' : 'failed', summary: outcome.detail })
       if (!outcome.ok) failures.push(outcome.detail)
       await supabase.functions.invoke('chat', {
@@ -1906,9 +1992,20 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     <>
       <div className="vs-backdrop vs-clear" onClick={closeVoiceMode} />
       <div className={`pill-wrap phase-${phase}`}>
-        {(phase === 'thinking' || phase === 'speaking' || (phase === 'listening' && heard) || error) && (
+        {(phase === 'thinking' || phase === 'speaking' || (phase === 'listening' && heard) || error || pendingCall) && (
           <div className="pill-caption">
-            {error ? error : caption}
+            {error ? error : pendingCall ? '' : caption}
+            {pendingCall && (
+              <div className="vs-confirm-item">
+                <span>{pendingCall.text}</span>
+                <button className="vs-chip" onClick={() => pendingCallRef.current?.resolve(true)}>
+                  Confirm
+                </button>
+                <button className="vs-chip" onClick={() => pendingCallRef.current?.resolve(false)}>
+                  Cancel
+                </button>
+              </div>
+            )}
             {lastAssistant?.confirmations && lastAssistant.confirmations.length > 0 && (
               <div className="vs-confirm">
                 {lastAssistant.confirmations.map((c) => (
@@ -1958,11 +2055,16 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
   const voiceScreen = (
     <>
     {overlayMode && <div className="vs-backdrop" onClick={closeVoiceMode} />}
-    <div className={`voice-screen phase-${phase}`} role="dialog" aria-label="Voice conversation with Myla">
+    <div
+      className={`voice-screen phase-${phase}`}
+      role="dialog"
+      aria-label="Voice conversation"
+      style={{ '--assistant-label': `"${botName.replace(/["\\]/g, '')}: "` } as CSSProperties}
+    >
       <div className="vs-top">
         <div className="vs-title">
           <MylaMark size={28} />
-          <span>Myla</span>
+          <span>{botName}</span>
         </div>
         <span className="vs-status">{statusText}</span>
         <button className="vs-close" onClick={closeVoiceMode} aria-label="End the voice conversation">
@@ -1979,6 +2081,19 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       </button>
 
       <p className="vs-caption">{caption}</p>
+      {pendingCall && (
+        <div className="vs-confirm">
+          <div className="vs-confirm-item">
+            <span>{pendingCall.text} Say confirm.</span>
+            <button className="vs-chip" onClick={() => pendingCallRef.current?.resolve(true)}>
+              Confirm
+            </button>
+            <button className="vs-chip" onClick={() => pendingCallRef.current?.resolve(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <p className="vs-error" role="alert">
@@ -2064,6 +2179,17 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
         </span>
       </div>
       <div className="card chat">
+        {pendingCall && (
+          <div className="confirm-item">
+            <span>{pendingCall.text} Say confirm.</span>
+            <button className="btn small" onClick={() => pendingCallRef.current?.resolve(true)}>
+              Confirm
+            </button>
+            <button className="btn ghost small" onClick={() => pendingCallRef.current?.resolve(false)}>
+              Cancel
+            </button>
+          </div>
+        )}
         <div className="chat-list" ref={listRef}>
           {!ready ? (
             <p className="muted">Loading…</p>
@@ -2763,6 +2889,7 @@ function timezoneOptions(current: string): string[] {
 function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
   const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
   const [displayName, setDisplayName] = useState('')
+  const [assistantName, setAssistantName] = useState('')
   const [morning, setMorning] = useState('')
   const [quietStart, setQuietStart] = useState('')
   const [quietEnd, setQuietEnd] = useState('')
@@ -2782,6 +2909,9 @@ function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
       setError(`Could not load settings: ${loadError.message}`)
       return
     }
+    // The assistant's name is read separately, so a missing column never hides the other settings.
+    const named = await supabase.from('settings').select('assistant_name').maybeSingle()
+    if (!named.error) setAssistantName(typeof named.data?.assistant_name === 'string' ? named.data.assistant_name : '')
     if (data) {
       setTimezone(data.timezone ?? 'UTC')
       setDisplayName(typeof data.display_name === 'string' ? data.display_name : '')
@@ -2830,8 +2960,16 @@ function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
       if (saveError) {
         setError(`Could not save settings: ${saveError.message}`)
       } else {
+        const nameResult = await supabase
+          .from('settings')
+          .update({ assistant_name: assistantName.trim() || null })
+          .eq('user_id', userData.user.id)
         await load() // show what the database now holds
-        setNotice('Saved.')
+        if (nameResult.error) {
+          setNotice('Saved, except the assistant name: it needs the 0005 database update first.')
+        } else {
+          setNotice('Saved.')
+        }
         onSaved()
       }
     } finally {
@@ -2844,7 +2982,16 @@ function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
       <h2>Settings</h2>
       <form className="card settings" onSubmit={save}>
         <label>
-          What Myla calls you
+          Assistant's name
+          <input
+            value={assistantName}
+            maxLength={30}
+            placeholder="Myla"
+            onChange={(e) => setAssistantName(e.target.value)}
+          />
+        </label>
+        <label>
+          What the assistant calls you
           <input
             value={displayName}
             maxLength={60}
@@ -2938,6 +3085,7 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
   const [apps, setApps] = useState<DeviceApp[]>([])
   const [musicPackage, setMusicPackage] = useState(() => readSetting('myla.musicApp') ?? '')
   const [blockedApps, setBlockedApps] = useState(() => readSetting('myla.blockedApps') ?? '')
+  const [countryCode, setCountryCode] = useState(() => readSetting('myla.countryCode') ?? '234')
 
   // Phone actions: is the phone plugin there, may Myla lock the screen, which apps exist.
   const loadActions = useCallback(async () => {
@@ -3119,6 +3267,21 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
             </div>
           </>
         )}
+        {actionsReady && (
+          <div className="quick">
+            <button
+              className="btn ghost small"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  await deviceOpenAssistantSettings()
+                }, 'Choose Myla as the digital assistant, open its settings and turn on Use text from screen.')
+              }
+            >
+              Let Myla read the screen
+            </button>
+          </div>
+        )}
         {actionsReady && !batteryOk && (
           <div className="quick">
             <button
@@ -3198,6 +3361,18 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
                   </option>
                 ))}
               </select>
+            </label>
+            <label className="field">
+              <span>Country code for numbers that start with 0</span>
+              <input
+                value={countryCode}
+                inputMode="numeric"
+                onChange={(e) => {
+                  const digits = e.target.value.replace(/[^0-9]/g, '').slice(0, 4)
+                  setCountryCode(digits)
+                  writeSetting('myla.countryCode', digits || '234')
+                }}
+              />
             </label>
             <label className="field">
               <span>Apps Myla must never open (separate with commas)</span>
