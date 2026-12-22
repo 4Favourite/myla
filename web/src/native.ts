@@ -376,6 +376,9 @@ export async function nativeSpeechReady(): Promise<{ ok: boolean; reason?: strin
 
 // Listens for one stretch of speech (the phone ends it at a short pause).
 // onPartial gets the live text, onEnded gets the last text heard.
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+let lastSegmentEnd = 0
+
 export async function startNativeSegment(
   handlers: {
     onPartial: (text: string) => void
@@ -403,19 +406,38 @@ export async function startNativeSegment(
     await SpeechRecognition.addListener('listeningState', (event) => {
       if (event.status === 'stopped' && !finished) {
         finished = true
+        lastSegmentEnd = Date.now()
         cleanup()
         handlers.onEnded(last)
       }
     }),
   )
-  try {
-    await SpeechRecognition.start({ language, maxResults: 5, partialResults: true, popup: false })
-  } catch (caught) {
-    if (!finished) {
-      finished = true
-      cleanup()
-      handlers.onError(caught instanceof Error ? caught.message : 'Could not start listening.')
+  // Give the last stretch a moment to let go of the microphone, and if the phone still says it
+  // is running, stop it and try again quietly instead of showing an error (and beeping).
+  const sinceEnd = Date.now() - lastSegmentEnd
+  if (sinceEnd < 450) await pause(450 - sinceEnd)
+  const tryStart = async (): Promise<string | null> => {
+    try {
+      await SpeechRecognition.start({ language, maxResults: 5, partialResults: true, popup: false })
+      return null
+    } catch (caught) {
+      return caught instanceof Error ? caught.message : 'Could not start listening.'
     }
+  }
+  let problem = await tryStart()
+  for (let attempt = 0; problem && /already|running|busy/i.test(problem) && attempt < 3; attempt++) {
+    try {
+      await SpeechRecognition.stop()
+    } catch {
+      // nothing was running
+    }
+    await pause(400)
+    problem = await tryStart()
+  }
+  if (problem && !finished) {
+    finished = true
+    cleanup()
+    handlers.onError(problem)
   }
 }
 
@@ -480,25 +502,41 @@ interface MylaDevicePlugin {
     packageName?: string
     reason?: string
   }>
-  playMusic(options: { query: string; packageName?: string; appName?: string; blocked: string[] }): Promise<{
+  playMusic(options: { query: string; packageName?: string; appName?: string; mode?: string; blocked: string[] }): Promise<{
     started: boolean
+    searched?: boolean
     opened_app_only?: boolean
     label?: string
     reason?: string
   }>
-  lockScreen(): Promise<{ locked: boolean; reason?: string }>
+  lockScreen(): Promise<{ locked: boolean; reason?: string; needs?: string }>
   adminStatus(): Promise<{ active: boolean }>
   requestAdmin(): Promise<{ requested: boolean; reason?: string }>
   openAdminSettings(): Promise<{ opened: boolean }>
   screenshotStatus(): Promise<{ enabled: boolean }>
   isOverlay(): Promise<{ overlay: boolean }>
   screenContext(): Promise<{ available: boolean; app: string; text: string }>
-  callStatus(): Promise<{ calls: boolean; contacts: boolean }>
-  requestCallPermissions(): Promise<{ calls: boolean; contacts: boolean }>
+  callStatus(): Promise<{ calls: boolean; contacts: boolean; sim: boolean }>
+  requestCallPermissions(options: { sim: boolean }): Promise<{ calls: boolean; contacts: boolean; sim: boolean }>
   findContacts(options: { name: string }): Promise<{ matches: { name: string; number: string }[]; denied?: boolean }>
-  placeCall(options: { number: string }): Promise<{ started: boolean; reason?: string }>
+  placeCall(options: { number: string; sim?: number; speaker?: boolean }): Promise<{ started: boolean; reason?: string; note?: string }>
   openWhatsAppChat(options: { number: string; text: string }): Promise<{ opened: boolean; reason?: string }>
   openAssistantSettings(): Promise<{ opened: boolean }>
+  setAlarm(options: { hour: number; minute: number; label: string; days: string[] }): Promise<{ started: boolean; reason?: string }>
+  setTimer(options: { seconds: number; label: string }): Promise<{ started: boolean; reason?: string }>
+  setVolume(options: { stream: string; level: number; change: string }): Promise<{ done: boolean; percent?: number; reason?: string }>
+  flashlight(options: { on: boolean }): Promise<{ done: boolean; reason?: string }>
+  openAirplaneSettings(): Promise<{ opened: boolean }>
+  notificationStatus(): Promise<{ allowed: boolean }>
+  openNotificationAccess(): Promise<{ opened: boolean }>
+  readNotifications(options: { app: string }): Promise<{
+    allowed: boolean
+    items: { app: string; title: string; text: string; count: number; when: number }[]
+  }>
+  whatsappCall(options: { name: string; video: boolean }): Promise<{ opened: boolean; reason?: string }>
+  openCameraVideo(): Promise<{ opened: boolean; reason?: string }>
+  startScreenRecording(): Promise<{ started: boolean; reason?: string }>
+  stopScreenRecording(): Promise<{ stopped: boolean; reason?: string }>
   batteryStatus(): Promise<{ exempt: boolean }>
   requestBatteryExemption(): Promise<{ opened: boolean }>
   openMyla(): Promise<void>
@@ -512,10 +550,11 @@ interface MylaDevicePlugin {
     count?: number
     skipped?: string
     reason?: string
+    needs?: string
   }>
   addListener(
     eventName: 'screenshotDone',
-    listener: (event: { label: string; ok: boolean; reason?: string }) => void,
+    listener: (event: { label: string; ok: boolean; reason?: string; needs?: string }) => void,
   ): Promise<PluginListenerHandle>
 }
 
@@ -613,12 +652,15 @@ export async function resolveContact(
   who: string,
   countryCode: string,
   needCalls: boolean,
+  needSim = false,
 ): Promise<{ name: string; number: string } | { error: string }> {
   const raw = who.trim()
   if (/^[+\d][\d\s().-]{5,}$/.test(raw)) return { name: raw, number: toInternational(raw, countryCode) }
   try {
     let status = await MylaDevice.callStatus()
-    if (!status.contacts || (needCalls && !status.calls)) status = await MylaDevice.requestCallPermissions()
+    if (!status.contacts || (needCalls && !status.calls) || (needSim && !status.sim)) {
+      status = await MylaDevice.requestCallPermissions({ sim: needSim })
+    }
     if (!status.contacts) return { error: 'Myla is not allowed to read your contacts. Allow it when Android asks, or give me the number.' }
     if (needCalls && !status.calls) return { error: 'Myla is not allowed to make calls. Allow it when Android asks.' }
     const found = await MylaDevice.findContacts({ name: raw })
@@ -635,9 +677,13 @@ export async function resolveContact(
   }
 }
 
-export async function devicePlaceCall(number: string): Promise<{ started: boolean; reason?: string }> {
+export async function devicePlaceCall(
+  number: string,
+  sim = 0,
+  speaker = false,
+): Promise<{ started: boolean; reason?: string; note?: string }> {
   try {
-    return await MylaDevice.placeCall({ number })
+    return await MylaDevice.placeCall({ number, sim, speaker })
   } catch (caught) {
     return { started: false, reason: caught instanceof Error ? caught.message : 'Could not start the call.' }
   }
@@ -649,6 +695,45 @@ export async function deviceOpenWhatsApp(number: string, text: string): Promise<
   } catch (caught) {
     return { opened: false, reason: caught instanceof Error ? caught.message : 'Could not open WhatsApp.' }
   }
+}
+
+export async function deviceWhatsAppCall(name: string, video: boolean): Promise<{ opened: boolean; reason?: string }> {
+  try {
+    return await MylaDevice.whatsappCall({ name, video })
+  } catch (caught) {
+    return { opened: false, reason: caught instanceof Error ? caught.message : 'Could not start the WhatsApp call.' }
+  }
+}
+
+// Message notifications on this phone (only if notification access was allowed). The content stays here.
+export async function deviceNotificationsAllowed(): Promise<boolean> {
+  try {
+    return (await MylaDevice.notificationStatus()).allowed
+  } catch {
+    return false
+  }
+}
+
+export async function deviceReadNotifications(
+  app: string,
+): Promise<{ app: string; title: string; text: string; count: number; when: number }[]> {
+  try {
+    return (await MylaDevice.readNotifications({ app })).items
+  } catch {
+    return []
+  }
+}
+
+// What a missing switch is called, so the app can ask for exactly that one.
+export type Need = 'screenshots' | 'admin' | 'overlay' | 'screen' | 'notifications'
+
+// Takes the user to the right Android screen for one missing switch.
+export async function fixNeed(need: Need): Promise<void> {
+  if (need === 'screenshots') await deviceOpenAccessibility()
+  else if (need === 'admin') await deviceRequestAdmin()
+  else if (need === 'overlay') await deviceOpenOverlaySettings()
+  else if (need === 'notifications') await MylaDevice.openNotificationAccess()
+  else await deviceOpenAssistantSettings()
 }
 
 // Whether Android is allowed to stop Myla in the background (it also switches services off).
@@ -739,7 +824,7 @@ export async function deviceOpenAccessibility(): Promise<boolean> {
 
 // Each screenshot is reported when it happens, even if Myla was in the background at the time.
 export async function onScreenshotDone(
-  callback: (event: { label: string; ok: boolean; reason?: string }) => void,
+  callback: (event: { label: string; ok: boolean; reason?: string; needs?: string }) => void,
 ): Promise<() => void> {
   if (!isNative) return () => {}
   try {
@@ -755,7 +840,7 @@ export async function runDeviceAction(
   action: string,
   args: Record<string, unknown>,
   musicPackage: string,
-): Promise<{ ok: boolean; detail: string }> {
+): Promise<{ ok: boolean; detail: string; need?: Need }> {
   const blocked = getBlockedApps()
   try {
     if (action === 'open_app') {
@@ -771,8 +856,12 @@ export async function runDeviceAction(
         query,
         appName: appName || undefined,
         packageName: musicPackage || undefined,
+        mode: String(args.mode ?? 'play'),
         blocked,
       })
+      if (result.started && result.searched) {
+        return { ok: true, detail: `Searching "${query}" in ${result.label ?? 'your music app'}. Tap the song to play it.` }
+      }
       if (result.started) {
         return {
           ok: true,
@@ -789,7 +878,13 @@ export async function runDeviceAction(
       const delayMs = Math.round(Number(args.delay_seconds ?? 3) * 1000)
       const caption = String(args.caption ?? '').trim()
       const result = await MylaDevice.takeScreenshots({ apps, delayMs, blocked })
-      if (!result.scheduled) return { ok: false, detail: result.reason ?? 'Could not start the screenshot.' }
+      if (!result.scheduled) {
+        return {
+          ok: false,
+          detail: result.reason ?? 'Could not start the screenshot.',
+          need: result.needs === 'screenshots' ? 'screenshots' : undefined,
+        }
+      }
       const count = result.count ?? 1
       return {
         ok: true,
@@ -799,11 +894,71 @@ export async function runDeviceAction(
           (result.skipped ? ` Skipped: ${result.skipped}.` : ''),
       }
     }
+    if (action === 'set_alarm') {
+      const at = new Date(String(args.at ?? ''))
+      if (Number.isNaN(at.getTime())) return { ok: false, detail: 'The alarm time was not valid.' }
+      const days = Array.isArray(args.repeat) ? (args.repeat as unknown[]).map((d) => String(d)) : []
+      const result = await MylaDevice.setAlarm({
+        hour: at.getHours(),
+        minute: at.getMinutes(),
+        label: String(args.label ?? ''),
+        days,
+      })
+      return result.started
+        ? { ok: true, detail: `Asked the Clock app to set the alarm${days.length > 0 ? ' (repeating)' : ''}. Open the Clock app to check it.` }
+        : { ok: false, detail: result.reason ?? 'Could not set the alarm.' }
+    }
+    if (action === 'set_timer') {
+      const result = await MylaDevice.setTimer({ seconds: Number(args.seconds ?? 60), label: String(args.label ?? '') })
+      return result.started
+        ? { ok: true, detail: 'Asked the Clock app to start the timer.' }
+        : { ok: false, detail: result.reason ?? 'Could not start the timer.' }
+    }
+    if (action === 'set_volume') {
+      const result = await MylaDevice.setVolume({
+        stream: String(args.stream ?? 'media'),
+        level: Number(args.level ?? -1),
+        change: String(args.change ?? ''),
+      })
+      return result.done
+        ? { ok: true, detail: `The ${String(args.stream ?? 'media')} volume is now ${result.percent ?? '?'} percent.` }
+        : { ok: false, detail: result.reason ?? 'Could not change the volume.' }
+    }
+    if (action === 'flashlight') {
+      const result = await MylaDevice.flashlight({ on: args.on !== false })
+      return result.done
+        ? { ok: true, detail: `The flashlight is ${args.on === false ? 'off' : 'on'}.` }
+        : { ok: false, detail: result.reason ?? 'Could not switch the flashlight.' }
+    }
+    if (action === 'airplane_settings') {
+      const result = await MylaDevice.openAirplaneSettings()
+      return result.opened
+        ? { ok: true, detail: 'Opened the airplane mode settings. Android needs you to tap the switch.' }
+        : { ok: false, detail: 'Could not open the airplane mode settings.' }
+    }
+    if (action === 'camera_video') {
+      const result = await MylaDevice.openCameraVideo()
+      return result.opened
+        ? { ok: true, detail: 'The camera is open in video mode. Tap the record button to start.' }
+        : { ok: false, detail: result.reason ?? 'Could not open the camera.' }
+    }
+    if (action === 'screen_record') {
+      if (args.action === 'stop') {
+        const stopped = await MylaDevice.stopScreenRecording()
+        return stopped.stopped
+          ? { ok: true, detail: 'Stopping the screen recording. It is saved in Movies/Myla.' }
+          : { ok: false, detail: stopped.reason ?? 'Could not stop the recording.' }
+      }
+      const started = await MylaDevice.startScreenRecording()
+      return started.started
+        ? { ok: true, detail: 'Recording the screen (video only). Use the Stop button in the notification, or ask me to stop.' }
+        : { ok: false, detail: started.reason ?? 'Could not start recording.' }
+    }
     if (action === 'lock_phone') {
       const result = await MylaDevice.lockScreen()
       return result.locked
         ? { ok: true, detail: 'Locked the screen.' }
-        : { ok: false, detail: result.reason ?? 'Could not lock the screen.' }
+        : { ok: false, detail: result.reason ?? 'Could not lock the screen.', need: result.needs === 'admin' ? 'admin' : undefined }
     }
   } catch (caught) {
     return { ok: false, detail: caught instanceof Error ? caught.message : 'The phone could not do that.' }

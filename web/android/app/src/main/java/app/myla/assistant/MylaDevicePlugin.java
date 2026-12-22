@@ -1,6 +1,7 @@
 package app.myla.assistant;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.SearchManager;
 import android.app.admin.DevicePolicyManager;
@@ -10,16 +11,25 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
+import android.media.projection.MediaProjectionManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.os.Looper;
+import android.provider.AlarmClock;
 import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.provider.Settings;
+import android.telecom.PhoneAccountHandle;
+import android.telecom.TelecomManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import android.widget.Toast;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -27,10 +37,15 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.PluginMethod;
+import androidx.activity.result.ActivityResult;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -45,7 +60,8 @@ import java.util.Set;
   name = "MylaDevice",
   permissions = {
     @Permission(alias = "calls", strings = { Manifest.permission.CALL_PHONE }),
-    @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS })
+    @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS }),
+    @Permission(alias = "phoneState", strings = { Manifest.permission.READ_PHONE_STATE })
   }
 )
 public class MylaDevicePlugin extends Plugin {
@@ -226,11 +242,35 @@ public class MylaDevicePlugin extends Plugin {
     call.resolve(result);
   }
 
+  // Links that open a search in the music app and run it (typing the words into the search box is not enough).
+  private Uri searchLink(String pkg, String query) {
+    String q = Uri.encode(query);
+    switch (pkg) {
+      case "com.spotify.music":
+        return Uri.parse("spotify:search:" + q);
+      case "com.google.android.apps.youtube.music":
+        return Uri.parse("https://music.youtube.com/search?q=" + q);
+      case "com.audiomack":
+        return Uri.parse("https://audiomack.com/search?q=" + q);
+      case "com.apple.android.music":
+        return Uri.parse("https://music.apple.com/search?term=" + q);
+      case "deezer.android.app":
+        return Uri.parse("deezer://www.deezer.com/search/" + q);
+      case "com.soundcloud.android":
+        return Uri.parse("https://soundcloud.com/search?q=" + q);
+      case "com.afmobi.boomplayer":
+        return Uri.parse("https://www.boomplay.com/search/default/" + q);
+      default:
+        return null;
+    }
+  }
+
   @PluginMethod
   public void playMusic(PluginCall call) {
     String query = call.getString("query", "");
     String pkg = call.getString("packageName", "");
     String appName = call.getString("appName", "");
+    String mode = call.getString("mode", "play");
     List<String> extra = readList(call, "blocked");
     JSObject result = new JSObject();
     if (query.trim().isEmpty()) {
@@ -257,6 +297,25 @@ public class MylaDevicePlugin extends Plugin {
     if (!pkg.isEmpty() && label.isEmpty()) {
       AppEntry chosen = findApp(pkg);
       if (chosen != null) label = chosen.label;
+    }
+    // Spotify and YouTube Music start playing from a spoken request. Every other app gets a
+    // search that really runs, so the results are on screen.
+    boolean playsFromRequest = pkg.equals("com.spotify.music") || pkg.equals("com.google.android.apps.youtube.music");
+    Uri link = pkg.isEmpty() ? null : searchLink(pkg, query);
+    if (link != null && (mode.equals("search") || !playsFromRequest)) {
+      try {
+        Intent view = new Intent(Intent.ACTION_VIEW, link);
+        view.setPackage(pkg);
+        view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(view);
+        result.put("started", true);
+        result.put("searched", true);
+        if (!label.isEmpty()) result.put("label", label);
+        call.resolve(result);
+        return;
+      } catch (Exception ignored) {
+        // fall through to the play request
+      }
     }
     Intent intent = new Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH);
     intent.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*");
@@ -360,7 +419,8 @@ public class MylaDevicePlugin extends Plugin {
     JSObject result = new JSObject();
     if (dpm == null || !dpm.isAdminActive(adminComponent())) {
       result.put("locked", false);
-      result.put("reason", "Myla is not allowed to lock the screen yet. Turn on Allow locking in More, Phone.");
+      result.put("reason", "Myla is not allowed to lock the screen yet.");
+      result.put("needs", "admin");
       call.resolve(result);
       return;
     }
@@ -481,16 +541,23 @@ public class MylaDevicePlugin extends Plugin {
     JSObject result = new JSObject();
     result.put("calls", getPermissionState("calls") == PermissionState.GRANTED);
     result.put("contacts", getPermissionState("contacts") == PermissionState.GRANTED);
+    result.put("sim", getPermissionState("phoneState") == PermissionState.GRANTED);
     call.resolve(result);
   }
 
+  // Asks only for what is missing (the SIM permission only when a SIM was named).
   @PluginMethod
   public void requestCallPermissions(PluginCall call) {
-    if (getPermissionState("calls") == PermissionState.GRANTED && getPermissionState("contacts") == PermissionState.GRANTED) {
+    boolean wantSim = call.getBoolean("sim", false);
+    List<String> missing = new ArrayList<>();
+    if (getPermissionState("calls") != PermissionState.GRANTED) missing.add("calls");
+    if (getPermissionState("contacts") != PermissionState.GRANTED) missing.add("contacts");
+    if (wantSim && getPermissionState("phoneState") != PermissionState.GRANTED) missing.add("phoneState");
+    if (missing.isEmpty()) {
       callStatus(call);
       return;
     }
-    requestPermissionForAliases(new String[] { "calls", "contacts" }, call, "callPermissionsDone");
+    requestPermissionForAliases(missing.toArray(new String[0]), call, "callPermissionsDone");
   }
 
   @PermissionCallback
@@ -543,6 +610,352 @@ public class MylaDevicePlugin extends Plugin {
     call.resolve(result);
   }
 
+  // Finds the phone account of SIM 1 or SIM 2 (needs the phone-state permission).
+  @SuppressLint("MissingPermission")
+  private PhoneAccountHandle findSimAccount(int simNumber) {
+    if (getPermissionState("phoneState") != PermissionState.GRANTED) return null;
+    try {
+      TelecomManager telecom = (TelecomManager) getContext().getSystemService(Context.TELECOM_SERVICE);
+      List<PhoneAccountHandle> accounts = telecom.getCallCapablePhoneAccounts();
+      SubscriptionManager subs = (SubscriptionManager) getContext().getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+      SubscriptionInfo info = subs.getActiveSubscriptionInfoForSimSlotIndex(simNumber - 1);
+      if (info != null) {
+        for (PhoneAccountHandle handle : accounts) {
+          String id = handle.getId();
+          if (id == null) continue;
+          if (id.equals(String.valueOf(info.getSubscriptionId())) || (info.getIccId() != null && id.contains(info.getIccId()))) {
+            return handle;
+          }
+        }
+      }
+      // the order of the phone's accounts usually follows its SIM slots
+      if (accounts.size() >= simNumber) return accounts.get(simNumber - 1);
+    } catch (Exception ignored) {
+      // fall back to the phone's usual SIM
+    }
+    return null;
+  }
+
+  // A WhatsApp voice or video call to a saved contact (WhatsApp adds a call entry to the contact).
+  @PluginMethod
+  public void whatsappCall(PluginCall call) {
+    String name = call.getString("name", "").trim();
+    boolean video = call.getBoolean("video", false);
+    JSObject result = new JSObject();
+    if (getPermissionState("contacts") != PermissionState.GRANTED) {
+      result.put("opened", false);
+      result.put("reason", "Myla is not allowed to read your contacts yet.");
+      call.resolve(result);
+      return;
+    }
+    String mime = video ? "vnd.android.cursor.item/vnd.com.whatsapp.video.call" : "vnd.android.cursor.item/vnd.com.whatsapp.voip.call";
+    long dataId = -1;
+    Cursor cursor = null;
+    try {
+      cursor = getContext().getContentResolver().query(
+        ContactsContract.Data.CONTENT_URI,
+        new String[] { ContactsContract.Data._ID },
+        ContactsContract.Data.MIMETYPE + "=? AND " + ContactsContract.Data.DISPLAY_NAME + " LIKE ?",
+        new String[] { mime, "%" + name + "%" },
+        null
+      );
+      if (cursor != null && cursor.moveToFirst()) dataId = cursor.getLong(0);
+    } catch (Exception ignored) {
+      // handled below
+    } finally {
+      if (cursor != null) cursor.close();
+    }
+    if (dataId < 0) {
+      result.put("opened", false);
+      result.put("reason", "I could not find " + name + " on WhatsApp calls. They need to be a saved contact who uses WhatsApp.");
+      call.resolve(result);
+      return;
+    }
+    try {
+      Intent intent = new Intent(Intent.ACTION_VIEW);
+      intent.setDataAndType(Uri.parse("content://com.android.contacts/data/" + dataId), mime);
+      intent.setPackage("com.whatsapp");
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+      result.put("reason", "WhatsApp would not start the call: " + e.getMessage());
+    }
+    call.resolve(result);
+  }
+
+  // ---- Alarms, timers, volume, flashlight, airplane settings ----
+
+  @PluginMethod
+  public void setAlarm(PluginCall call) {
+    int hour = call.getInt("hour", 0);
+    int minute = call.getInt("minute", 0);
+    String label = call.getString("label", "");
+    JSArray days = call.getArray("days");
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(AlarmClock.ACTION_SET_ALARM);
+      intent.putExtra(AlarmClock.EXTRA_HOUR, hour);
+      intent.putExtra(AlarmClock.EXTRA_MINUTES, minute);
+      intent.putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+      if (!label.isEmpty()) intent.putExtra(AlarmClock.EXTRA_MESSAGE, label);
+      ArrayList<Integer> repeat = new ArrayList<>();
+      if (days != null) {
+        for (int i = 0; i < days.length(); i++) {
+          String day = days.optString(i, "");
+          if (day.equals("mon")) repeat.add(Calendar.MONDAY);
+          else if (day.equals("tue")) repeat.add(Calendar.TUESDAY);
+          else if (day.equals("wed")) repeat.add(Calendar.WEDNESDAY);
+          else if (day.equals("thu")) repeat.add(Calendar.THURSDAY);
+          else if (day.equals("fri")) repeat.add(Calendar.FRIDAY);
+          else if (day.equals("sat")) repeat.add(Calendar.SATURDAY);
+          else if (day.equals("sun")) repeat.add(Calendar.SUNDAY);
+        }
+      }
+      if (!repeat.isEmpty()) intent.putIntegerArrayListExtra(AlarmClock.EXTRA_DAYS, repeat);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("started", true);
+    } catch (Exception e) {
+      result.put("started", false);
+      result.put("reason", "The Clock app would not set the alarm: " + e.getMessage());
+    }
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void setTimer(PluginCall call) {
+    int seconds = call.getInt("seconds", 60);
+    String label = call.getString("label", "");
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(AlarmClock.ACTION_SET_TIMER);
+      intent.putExtra(AlarmClock.EXTRA_LENGTH, seconds);
+      intent.putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+      if (!label.isEmpty()) intent.putExtra(AlarmClock.EXTRA_MESSAGE, label);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("started", true);
+    } catch (Exception e) {
+      result.put("started", false);
+      result.put("reason", "The Clock app would not start the timer: " + e.getMessage());
+    }
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void setVolume(PluginCall call) {
+    String name = call.getString("stream", "media");
+    int level = call.getInt("level", -1);
+    String change = call.getString("change", "");
+    JSObject result = new JSObject();
+    AudioManager audio = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+    if (audio == null) {
+      result.put("done", false);
+      result.put("reason", "Android would not give access to the volume.");
+      call.resolve(result);
+      return;
+    }
+    int stream = AudioManager.STREAM_MUSIC;
+    if (name.equals("ring")) stream = AudioManager.STREAM_RING;
+    else if (name.equals("alarm")) stream = AudioManager.STREAM_ALARM;
+    else if (name.equals("notification")) stream = AudioManager.STREAM_NOTIFICATION;
+    int max = audio.getStreamMaxVolume(stream);
+    int current = audio.getStreamVolume(stream);
+    int step = Math.max(1, Math.round(max * 0.15f));
+    int target = current;
+    if (level >= 0) target = Math.round(max * level / 100f);
+    else if (change.equals("up")) target = Math.min(max, current + step);
+    else if (change.equals("down")) target = Math.max(0, current - step);
+    else if (change.equals("mute")) target = 0;
+    else if (change.equals("max")) target = max;
+    try {
+      audio.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI);
+      result.put("done", true);
+      result.put("percent", max == 0 ? 0 : Math.round(100f * target / max));
+    } catch (SecurityException e) {
+      result.put("done", false);
+      result.put("reason", "Android needs Do Not Disturb access before an app can change that volume.");
+    } catch (Exception e) {
+      result.put("done", false);
+      result.put("reason", "Android would not change the volume: " + e.getMessage());
+    }
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void flashlight(PluginCall call) {
+    boolean on = call.getBoolean("on", true);
+    JSObject result = new JSObject();
+    try {
+      CameraManager manager = (CameraManager) getContext().getSystemService(Context.CAMERA_SERVICE);
+      for (String id : manager.getCameraIdList()) {
+        CameraCharacteristics characteristics = manager.getCameraCharacteristics(id);
+        Boolean flash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+        Integer facing = characteristics.get(CameraCharacteristics.LENS_FACING);
+        if (Boolean.TRUE.equals(flash) && facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
+          manager.setTorchMode(id, on);
+          result.put("done", true);
+          call.resolve(result);
+          return;
+        }
+      }
+      result.put("done", false);
+      result.put("reason", "This phone has no flashlight that Myla can reach.");
+    } catch (Exception e) {
+      result.put("done", false);
+      result.put("reason", "Android would not switch the flashlight: " + e.getMessage());
+    }
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void openAirplaneSettings(PluginCall call) {
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+    }
+    call.resolve(result);
+  }
+
+  // ---- Message notifications (only if the user allowed notification access) ----
+
+  private boolean notificationAccessOn() {
+    return NotificationManagerCompat.getEnabledListenerPackages(getContext()).contains(getContext().getPackageName());
+  }
+
+  @PluginMethod
+  public void notificationStatus(PluginCall call) {
+    JSObject result = new JSObject();
+    result.put("allowed", notificationAccessOn());
+    call.resolve(result);
+  }
+
+  @PluginMethod
+  public void openNotificationAccess(PluginCall call) {
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+    }
+    call.resolve(result);
+  }
+
+  // The unread message notifications, newest first. The content stays on the phone.
+  @PluginMethod
+  public void readNotifications(PluginCall call) {
+    String app = call.getString("app", "").trim().toLowerCase(Locale.ROOT);
+    JSObject result = new JSObject();
+    if (!notificationAccessOn()) {
+      result.put("allowed", false);
+      result.put("items", new JSArray());
+      call.resolve(result);
+      return;
+    }
+    List<MylaNotificationListener.Item> snapshot = new ArrayList<>();
+    synchronized (MylaNotificationListener.items) {
+      snapshot.addAll(MylaNotificationListener.items.values());
+    }
+    JSArray list = new JSArray();
+    for (int i = snapshot.size() - 1; i >= 0 && list.length() < 15; i--) {
+      MylaNotificationListener.Item item = snapshot.get(i);
+      if (!app.isEmpty() && !item.app.toLowerCase(Locale.ROOT).contains(app)) continue;
+      JSObject entry = new JSObject();
+      entry.put("app", item.app);
+      entry.put("title", item.title);
+      entry.put("text", item.text);
+      entry.put("count", item.count);
+      entry.put("when", item.when);
+      list.put(entry);
+    }
+    result.put("allowed", true);
+    result.put("items", list);
+    call.resolve(result);
+  }
+
+  // ---- Camera and screen recording ----
+
+  @PluginMethod
+  public void openCameraVideo(PluginCall call) {
+    JSObject result = new JSObject();
+    try {
+      Intent intent = new Intent(MediaStore.INTENT_ACTION_VIDEO_CAMERA);
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+      result.put("reason", "Android would not open the camera: " + e.getMessage());
+    }
+    call.resolve(result);
+  }
+
+  // Android always shows its own "Start now" dialog first. After it, recording runs in a service.
+  @PluginMethod
+  public void startScreenRecording(PluginCall call) {
+    if (ScreenRecordService.running) {
+      JSObject already = new JSObject();
+      already.put("started", false);
+      already.put("reason", "The screen is already being recorded.");
+      call.resolve(already);
+      return;
+    }
+    MediaProjectionManager manager = (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+    startActivityForResult(call, manager.createScreenCaptureIntent(), "recordPermissionResult");
+  }
+
+  @ActivityCallback
+  private void recordPermissionResult(PluginCall call, ActivityResult result) {
+    if (call == null) return;
+    JSObject out = new JSObject();
+    if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+      Intent service = new Intent(getContext(), ScreenRecordService.class);
+      service.setAction(ScreenRecordService.ACTION_START);
+      service.putExtra("resultCode", result.getResultCode());
+      service.putExtra("data", result.getData());
+      ContextCompat.startForegroundService(getContext(), service);
+      out.put("started", true);
+      // step aside so the recording shows the other apps
+      Activity activity = getActivity();
+      if (activity instanceof OverlayActivity) activity.finish();
+      else if (activity != null) activity.moveTaskToBack(true);
+    } else {
+      out.put("started", false);
+      out.put("reason", "You did not allow screen recording.");
+    }
+    call.resolve(out);
+  }
+
+  @PluginMethod
+  public void stopScreenRecording(PluginCall call) {
+    JSObject out = new JSObject();
+    if (!ScreenRecordService.running) {
+      out.put("stopped", false);
+      out.put("reason", "The screen is not being recorded.");
+    } else {
+      try {
+        Intent service = new Intent(getContext(), ScreenRecordService.class);
+        service.setAction(ScreenRecordService.ACTION_STOP);
+        getContext().startService(service);
+        out.put("stopped", true);
+      } catch (Exception e) {
+        out.put("stopped", false);
+        out.put("reason", "Use the Stop button in the recording notification.");
+      }
+    }
+    call.resolve(out);
+  }
+
   @PluginMethod
   public void placeCall(PluginCall call) {
     String number = call.getString("number", "").trim();
@@ -557,7 +970,33 @@ public class MylaDevicePlugin extends Plugin {
       try {
         Intent intent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(number)));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        int sim = call.getInt("sim", 0) == null ? 0 : call.getInt("sim", 0);
+        boolean speaker = call.getBoolean("speaker", false);
+        if (sim > 0) {
+          PhoneAccountHandle handle = findSimAccount(sim);
+          if (handle != null) intent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle);
+          else result.put("note", "I could not choose SIM " + sim + ", so the phone used its usual SIM.");
+        }
+        if (speaker) intent.putExtra(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true);
         getContext().startActivity(intent);
+        if (speaker) {
+          // some phones ignore the request above, so also switch the speaker on once connected
+          final Context appContext = getContext().getApplicationContext();
+          new Handler(Looper.getMainLooper()).postDelayed(
+            new Runnable() {
+              @Override
+              public void run() {
+                try {
+                  AudioManager audio = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+                  if (audio != null) audio.setSpeakerphoneOn(true);
+                } catch (Exception ignored) {
+                  // the phone keeps its own choice
+                }
+              }
+            },
+            3500
+          );
+        }
         result.put("started", true);
       } catch (Exception e) {
         result.put("started", false);
@@ -767,6 +1206,7 @@ public class MylaDevicePlugin extends Plugin {
     event.put("label", label);
     event.put("ok", ok);
     event.put("reason", reason);
+    event.put("needs", reason.contains("display over other apps") ? "overlay" : "");
     notifyListeners("screenshotDone", event, true);
     // A short message on screen as well: the app window may be gone by now.
     String text = ok ? "Screenshot requested: " + label : "Screenshot failed: " + label + ". " + reason;
@@ -833,7 +1273,8 @@ public class MylaDevicePlugin extends Plugin {
     JSObject result = new JSObject();
     if (MylaAccessibilityService.instance == null) {
       result.put("scheduled", false);
-      result.put("reason", "Screenshots are not allowed yet. Turn on Myla in your phone's Accessibility settings (More, Phone, Allow screenshots).");
+      result.put("reason", "Screenshots are switched off. Turn on Myla screenshots in Accessibility.");
+      result.put("needs", "screenshots");
       call.resolve(result);
       return;
     }

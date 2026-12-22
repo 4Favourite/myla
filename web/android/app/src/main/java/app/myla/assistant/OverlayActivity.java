@@ -3,6 +3,8 @@ package app.myla.assistant;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.WindowManager;
 import androidx.core.graphics.Insets;
@@ -14,6 +16,40 @@ import com.getcapacitor.BridgeActivity;
 // in, instead of switching to the full Myla app. It runs the same web app in a transparent
 // window; the page notices it is in the overlay and shows only the voice panel.
 public class OverlayActivity extends BridgeActivity {
+
+  private boolean visible = false;
+
+  // Capacitor switches every screen to its own opaque theme once the window is open, which
+  // is what hid the app behind the bar. Keep Myla's see-through theme instead.
+  @Override
+  public void setTheme(int resid) {
+    int capacitorTheme = getResources().getIdentifier("AppTheme_NoActionBar", "style", getPackageName());
+    if (resid == capacitorTheme) return;
+    super.setTheme(resid);
+  }
+
+  @Override
+  public void onStart() {
+    super.onStart();
+    visible = true;
+  }
+
+  // If you leave the bar (for example Myla opened another app) close it after a while, so an
+  // old bar is never left behind. The delay lets Myla finish what she is saying.
+  @Override
+  public void onStop() {
+    super.onStop();
+    visible = false;
+    new Handler(Looper.getMainLooper()).postDelayed(
+      new Runnable() {
+        @Override
+        public void run() {
+          if (!visible && !isFinishing()) finish();
+        }
+      },
+      20000
+    );
+  }
 
   @Override
   public void onCreate(Bundle savedInstanceState) {

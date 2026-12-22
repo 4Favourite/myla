@@ -1,28 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, FormEvent } from 'react'
+import type { FormEvent } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { createPortal } from 'react-dom'
 import { configError, supabase } from './lib/supabase'
 import { isValidZone, zonedTimeToUtc, zoneYmd } from './time'
 import {
   isNative,
-  deviceAdminActive,
   deviceApps,
   deviceAvailable,
-  deviceBackgroundAllowed,
-  deviceBatteryExempt,
   deviceFinishOverlay,
   deviceIsOverlay,
-  deviceOpenAccessibility,
-  deviceOpenAppPermissions,
-  deviceOpenAssistantSettings,
+  deviceNotificationsAllowed,
   deviceOpenWhatsApp,
+  deviceReadNotifications,
+  deviceWhatsAppCall,
+  fixNeed,
   devicePlaceCall,
   deviceScreenContext,
   deviceOpenMyla,
-  deviceOpenOverlaySettings,
-  deviceRequestAdmin,
-  deviceRequestBattery,
   deviceScreenshotsAllowed,
   listenForDelivery,
   nativeSpeak,
@@ -41,11 +36,11 @@ import {
   stopNativeListening,
   syncPhone,
 } from './native'
-import type { DeviceApp, NativeVoice, PhoneStatus } from './native'
+import type { DeviceApp, NativeVoice, Need, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9m'
+const WEB_VERSION = '9p'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -236,6 +231,11 @@ export default function App() {
   // null while we find out whether this is the see-through panel from the power button
   const [overlay, setOverlay] = useState<boolean | null>(isNative ? null : false)
 
+  // Text size chosen in Settings (kept on this device).
+  useEffect(() => {
+    document.documentElement.dataset.size = readSetting('myla.textSize') ?? 'normal'
+  }, [])
+
   useEffect(() => {
     if (!isNative) return
     void deviceIsOverlay().then((value) => {
@@ -346,7 +346,6 @@ function Dashboard({ email }: { email: string }) {
   const [moreTab, setMoreTab] = useState<MoreTab>('reminders')
   const online = useOnline()
   const [displayName, setDisplayName] = useState('')
-  const [assistantName, setAssistantName] = useState('Myla')
   const [zoneTick, setZoneTick] = useState(0)
 
   // The morning summary alert was tapped: show the Chat tab (Chat then asks for the summary).
@@ -360,10 +359,6 @@ function Dashboard({ email }: { email: string }) {
   // What you asked Myla to call you (a setting).
   const loadName = useCallback(async () => {
     const { data } = await supabase.from('settings').select('display_name, timezone').maybeSingle()
-    const named = await supabase.from('settings').select('assistant_name').maybeSingle()
-    if (!named.error && typeof named.data?.assistant_name === 'string' && named.data.assistant_name.trim()) {
-      setAssistantName(named.data.assistant_name.trim())
-    }
     setDisplayName(typeof data?.display_name === 'string' ? data.display_name : '')
     if (isNative && typeof data?.display_name === 'string') setSpeechVocabulary(data.display_name.split(/\s+/))
     setAppZone(typeof data?.timezone === 'string' ? data.timezone : '')
@@ -383,11 +378,23 @@ function Dashboard({ email }: { email: string }) {
       .order('created_at', { ascending: false })
       .limit(500)
     if (loadError) {
-      setError(`Could not load tasks: ${loadError.message}`)
+      // Offline (or the service is down): show the last list this phone saved.
+      const saved = readSetting('myla.cache.tasks')
+      if (saved) {
+        try {
+          setTasks(JSON.parse(saved) as Task[])
+          setError('You look offline. Showing the last tasks saved on this phone.')
+        } catch {
+          setError(`Could not load tasks: ${loadError.message}`)
+        }
+      } else {
+        setError(`Could not load tasks: ${loadError.message}`)
+      }
     } else {
       setError(null)
       setTasks((data ?? []) as Task[])
       setLoadedAt(new Date())
+      writeSetting('myla.cache.tasks', JSON.stringify(data ?? []))
     }
     setLoading(false)
   }, [])
@@ -521,7 +528,7 @@ function Dashboard({ email }: { email: string }) {
       <header className="hud-top">
         <div className="hud-brand">
           <MylaMark size={28} />
-          <span className="hud-word">{assistantName.toUpperCase()}</span>
+          <span className="hud-word">MYLA</span>
         </div>
         <span className={online ? 'hud-link on' : 'hud-link'}>
           <i className="dot" /> {online ? 'Online' : 'Offline'}
@@ -969,6 +976,7 @@ type VoiceSession = {
   timer: number | null
   recognition: RecognitionLike | null
   nativeActive: boolean
+  idle: number
 }
 
 type SpeechResultLike = { isFinal: boolean; 0: { transcript: string } }
@@ -1014,6 +1022,16 @@ function preferredVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | 
 }
 
 // What is safe to read aloud: no hidden quick replies, no leftover "suggestions" text, no markdown symbols.
+function needText(need: Need): string {
+  if (need === 'notifications') {
+    return 'To check your messages, allow Myla notification access. She only reads message notifications on this phone: never banking or code messages, nothing is stored, and nothing is sent anywhere.'
+  }
+  if (need === 'screenshots') return 'Myla needs the screenshot switch turned on in Android.'
+  if (need === 'admin') return 'Myla needs your permission to lock the screen.'
+  if (need === 'overlay') return 'Android would not let Myla open the next app. Allow Myla to display over other apps?'
+  return 'To see what is on your screen, turn on Use text from screen for Myla.'
+}
+
 function cleanForSpeech(text: string): string {
   return text
     .replace(/\[\[[^\]]*\]\]/g, ' ')
@@ -1125,22 +1143,30 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
   const sendTextRef = useRef<(text: string, mode?: 'text' | 'voice') => Promise<void>>(sendText)
   const canActRef = useRef(false)
   const phoneBusyRef = useRef(false)
-  const [botName, setBotName] = useState('Myla')
+  const startsRef = useRef<number[]>([])
   const [pendingCall, setPendingCall] = useState<{ text: string } | null>(null)
-  const pendingCallRef = useRef<{ resolve: (ok: boolean) => void } | null>(null)
-  useEffect(() => {
-    void supabase
-      .from('settings')
-      .select('assistant_name')
-      .maybeSingle()
-      .then(({ data, error: nameError }) => {
-        if (!nameError && typeof data?.assistant_name === 'string' && data.assistant_name.trim()) {
-          setBotName(data.assistant_name.trim())
-        }
-      })
-  }, [])
+  // A switch Android needs turned on, asked for only at the moment it is needed.
+  const [needPrompt, setNeedPrompt] = useState<{ need: Need; text: string } | null>(null)
+  const pendingCallRef = useRef<{ resolve: (ok: boolean) => void; revise?: (text: string) => void } | null>(null)
   useEffect(() => {
     if (isNative) void deviceAvailable().then((ok) => (canActRef.current = ok))
+  }, [])
+  // If Android switched the screenshot permission off by itself, say so once, with the button to fix it.
+  useEffect(() => {
+    if (!isNative) return
+    const check = () => {
+      if (document.visibilityState !== 'visible') return
+      void deviceScreenshotsAllowed().then((allowed) => {
+        if (allowed) writeSetting('myla.shotsWereOn', '1')
+        else if (readSetting('myla.shotsWereOn') === '1') {
+          writeSetting('myla.shotsWereOn', '0')
+          setNeedPrompt({ need: 'screenshots', text: 'Android switched Myla’s screenshot permission off. Turn it back on?' })
+        }
+      })
+    }
+    check()
+    document.addEventListener('visibilitychange', check)
+    return () => document.removeEventListener('visibilitychange', check)
   }, [])
   // Each screenshot is reported when it happens, even if Myla was in the background.
   useEffect(() => {
@@ -1150,6 +1176,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       const text = event.ok
         ? `Android accepted the screenshot request for ${event.label}. It should be in your gallery.`
         : `I could not take the screenshot of ${event.label}. ${event.reason ?? ''}`.trim()
+      if (event.needs === 'overlay') setNeedPrompt({ need: 'overlay', text: needText('overlay') })
       setMessages((current) => [...current, { id: `shot-${Date.now()}-${Math.random()}`, role: 'assistant', content: text }])
     }).then((fn) => {
       if (cancelled) fn()
@@ -1230,6 +1257,11 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
   useEffect(() => {
     let cancelled = false
     async function loadHistory() {
+      // The floating bar does not need the old messages: it opens at once and the function joins the latest chat.
+      if (overlayMode) {
+        setReady(true)
+        return
+      }
       const { data: convo, error: convoError } = await supabase
         .from('conversations')
         .select('id')
@@ -1459,10 +1491,15 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
         },
         onEnded: (lastText) => {
           session.nativeActive = false
-          if (lastText) session.text = `${session.text} ${lastText}`.trim()
+          if (lastText) {
+            session.text = `${session.text} ${lastText}`.trim()
+            session.idle = 0
+          } else {
+            session.idle += 1 // a stretch with nothing said
+          }
           session.interim = ''
           const tooLong = Date.now() - session.startedAt > 120000
-          if (!session.done && !tooLong) {
+          if (!session.done && !tooLong && session.idle < 3) {
             runNativeRecognition(session) // the phone stopped at a short pause: keep listening
             return
           }
@@ -1472,7 +1509,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
           session.nativeActive = false
           session.failed = true
           session.done = true
-          setError(message)
+          setError(/already|running|busy/i.test(message) ? 'The speech service is busy right now. Tap the orb to try again.' : message)
           finishListening()
         },
       },
@@ -1534,6 +1571,16 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       return
     }
     if ((!isNative && !getRecognitionCtor()) || sending) return
+    // Too many restarts in a short time means the speech service is struggling: stop, instead of beeping on.
+    const now = Date.now()
+    startsRef.current = startsRef.current.filter((t) => now - t < 10000)
+    if (startsRef.current.length >= 5) {
+      startsRef.current = []
+      setError('Voice paused: the speech service kept restarting. Tap the orb to try again.')
+      if (voiceActiveRef.current) pauseVoice()
+      return
+    }
+    startsRef.current.push(now)
     stopSpeaking() // talking over Myla interrupts her
     const session: VoiceSession = {
       text: '',
@@ -1545,6 +1592,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       timer: null,
       recognition: null,
       nativeActive: false,
+      idle: 0,
     }
     voiceRef.current = session
     setError(null)
@@ -1734,22 +1782,96 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     })
   }
 
-  async function handleCall(who: string): Promise<{ ok: boolean; detail: string }> {
-    const found = await resolveContact(who, readSetting('myla.countryCode') ?? '234', true)
+  async function handleCall(args: Record<string, unknown>): Promise<{ ok: boolean; detail: string; need?: Need }> {
+    const who = String(args.who ?? '').trim()
+    const sim = Number(args.sim) === 1 || Number(args.sim) === 2 ? Number(args.sim) : 0
+    const speaker = args.speaker === true
+    const whatsapp = args.whatsapp === true
+    const video = args.video === true
+    const found = await resolveContact(who, readSetting('myla.countryCode') ?? '234', !whatsapp, sim > 0 && !whatsapp)
     if ('error' in found) return { ok: false, detail: found.error }
-    const label = found.name === found.number ? found.number : `${found.name} on ${found.number}`
-    const yes = await askLocalConfirm(`Call ${label}?`)
+    const label = found.name === found.number ? 'that number' : found.name
+    const yes = await askLocalConfirm(`Call ${label}${whatsapp ? ' on WhatsApp' : sim > 0 ? ` on SIM ${sim}` : ''}?`)
     if (!yes) return { ok: false, detail: 'Call cancelled.' }
-    const result = await devicePlaceCall(found.number)
+    if (whatsapp) {
+      const result = await deviceWhatsAppCall(found.name, video)
+      return result.opened
+        ? { ok: true, detail: `Calling ${found.name} on WhatsApp.` }
+        : { ok: false, detail: result.reason ?? 'Could not start the WhatsApp call.' }
+    }
+    const result = await devicePlaceCall(found.number, sim, speaker)
     return result.started
-      ? { ok: true, detail: `Calling ${found.name}.` }
+      ? { ok: true, detail: `Calling ${found.name}.${result.note ? ` ${result.note}` : ''}` }
       : { ok: false, detail: result.reason ?? 'Could not start the call.' }
+  }
+
+  // Reads the message back; the user says confirm, or says the corrected message, which is read back again.
+  function askMessageConfirm(name: string, initial: string): Promise<string | null> {
+    return new Promise((resolve) => {
+      let message = initial
+      const timer = window.setTimeout(() => finish(null), 120000)
+      const finish = (value: string | null) => {
+        window.clearTimeout(timer)
+        pendingCallRef.current = null
+        setPendingCall(null)
+        resolve(value)
+      }
+      const prompt = () => {
+        const text = `Message to ${name}: “${message}”. Say confirm, or say the correct message.`
+        setPendingCall({ text })
+        speak(text)
+      }
+      pendingCallRef.current = {
+        resolve: (ok) => finish(ok ? message : null),
+        revise: (said) => {
+          message = said.trim()
+          prompt()
+        },
+      }
+      prompt()
+    })
+  }
+
+  // Counts or reads out unread message notifications. The text is read by the phone itself and is
+  // never sent to the AI or the server; only a plain "checked" goes back to the activity log.
+  async function handleMessages(args: Record<string, unknown>): Promise<{ ok: boolean; detail: string; need?: Need }> {
+    if (!(await deviceNotificationsAllowed())) {
+      return { ok: false, detail: 'Myla needs notification access to see your messages.', need: 'notifications' }
+    }
+    const items = await deviceReadNotifications(String(args.app ?? ''))
+    const show = (text: string) => {
+      setMessages((current) => [...current, { id: `local-${Date.now()}`, role: 'assistant', content: text }])
+      speak(text)
+    }
+    if (items.length === 0) {
+      show('You have no unread messages that I can see.')
+      return { ok: true, detail: 'Checked: no unread messages.' }
+    }
+    if (args.action === 'read') {
+      const lines = items.slice(0, 6).map((i) => `${i.app}, ${i.title}: ${i.text}`)
+      show(lines.join('. '))
+      return { ok: true, detail: 'Read your unread messages aloud on the phone.' }
+    }
+    const byApp = new Map<string, { messages: number; chats: Set<string> }>()
+    for (const item of items) {
+      const entry = byApp.get(item.app) ?? { messages: 0, chats: new Set<string>() }
+      entry.messages += item.count
+      entry.chats.add(item.title)
+      byApp.set(item.app, entry)
+    }
+    const text = Array.from(byApp.entries())
+      .map(([app, v]) => `${app}: ${v.messages} unread message${v.messages === 1 ? '' : 's'} from ${v.chats.size} chat${v.chats.size === 1 ? '' : 's'}`)
+      .join('. ')
+    show(text)
+    return { ok: true, detail: 'Checked your unread messages on the phone.' }
   }
 
   async function handleWhatsApp(who: string, message: string): Promise<{ ok: boolean; detail: string }> {
     const found = await resolveContact(who, readSetting('myla.countryCode') ?? '234', false)
     if ('error' in found) return { ok: false, detail: found.error }
-    const result = await deviceOpenWhatsApp(found.number, message)
+    const finalMessage = await askMessageConfirm(found.name, message)
+    if (finalMessage === null) return { ok: false, detail: 'Message cancelled.' }
+    const result = await deviceOpenWhatsApp(found.number, finalMessage)
     return result.opened
       ? { ok: true, detail: `Opened the chat with ${found.name} with your message typed. Press send yourself.` }
       : { ok: false, detail: result.reason ?? 'Could not open WhatsApp.' }
@@ -1768,6 +1890,10 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
         waiting.resolve(false)
         return
       }
+      if (waiting.revise && text.trim()) {
+        waiting.revise(text)
+        return
+      }
     }
     if (!text || sending) return
     stopSpeaking()
@@ -1782,6 +1908,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       if (overlayMode && /\b(screen|this|here|page|chat|message|post|read|summari[sz]e|reply|translate|explain|says?|written|showing|looking at)\b/i.test(text)) {
         const onScreen = await deviceScreenContext()
         if (onScreen.available) screenForRequest = { app: onScreen.app, text: onScreen.text.slice(0, 2500) }
+        else setNeedPrompt({ need: 'screen', text: needText('screen') })
       }
       const { data, error: invokeError } = await supabase.functions.invoke('chat', {
         body: {
@@ -1869,14 +1996,17 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     const phoneActions: ChatAction[] = []
     const failures: string[] = []
     for (const request of requests) {
-      const outcome =
+      const outcome: { ok: boolean; detail: string; need?: Need } =
         request.action === 'make_call'
-          ? await handleCall(String(request.args.who ?? ''))
+          ? await handleCall(request.args)
+          : request.action === 'check_messages'
+            ? await handleMessages(request.args)
           : request.action === 'whatsapp_message'
             ? await handleWhatsApp(String(request.args.who ?? ''), String(request.args.message ?? ''))
             : await runDeviceAction(request.action, request.args, musicPackage)
       phoneActions.push({ label: 'On your phone', status: outcome.ok ? 'succeeded' : 'failed', summary: outcome.detail })
       if (!outcome.ok) failures.push(outcome.detail)
+      if (!outcome.ok && outcome.need) setNeedPrompt({ need: outcome.need, text: needText(outcome.need) })
       await supabase.functions.invoke('chat', {
         body: {
           action: 'device_result',
@@ -1992,9 +2122,12 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     <>
       <div className="vs-backdrop vs-clear" onClick={closeVoiceMode} />
       <div className={`pill-wrap phase-${phase}`}>
-        {(phase === 'thinking' || phase === 'speaking' || (phase === 'listening' && heard) || error || pendingCall) && (
+        {(phase === 'thinking' || phase === 'speaking' || (phase === 'listening' && heard) || error || pendingCall || needPrompt) && (
           <div className="pill-caption">
-            {error ? error : pendingCall ? '' : caption}
+            {error ? error : pendingCall || needPrompt ? '' : caption}
+            {needPrompt && (
+              <div className="vs-confirm-item"><span>{needPrompt.text}</span><button className="vs-chip" onClick={() => { void fixNeed(needPrompt.need); setNeedPrompt(null) }}>Allow</button><button className="vs-chip" onClick={() => setNeedPrompt(null)}>Not now</button></div>
+            )}
             {pendingCall && (
               <div className="vs-confirm-item">
                 <span>{pendingCall.text}</span>
@@ -2059,12 +2192,11 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       className={`voice-screen phase-${phase}`}
       role="dialog"
       aria-label="Voice conversation"
-      style={{ '--assistant-label': `"${botName.replace(/["\\]/g, '')}: "` } as CSSProperties}
     >
       <div className="vs-top">
         <div className="vs-title">
           <MylaMark size={28} />
-          <span>{botName}</span>
+          <span>Myla</span>
         </div>
         <span className="vs-status">{statusText}</span>
         <button className="vs-close" onClick={closeVoiceMode} aria-label="End the voice conversation">
@@ -2081,6 +2213,11 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       </button>
 
       <p className="vs-caption">{caption}</p>
+      {needPrompt && (
+        <div className="vs-confirm">
+          <div className="vs-confirm-item"><span>{needPrompt.text}</span><button className="vs-chip" onClick={() => { void fixNeed(needPrompt.need); setNeedPrompt(null) }}>Allow</button><button className="vs-chip" onClick={() => setNeedPrompt(null)}>Not now</button></div>
+        </div>
+      )}
       {pendingCall && (
         <div className="vs-confirm">
           <div className="vs-confirm-item">
@@ -2179,6 +2316,9 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
         </span>
       </div>
       <div className="card chat">
+        {needPrompt && (
+          <div className="confirm-item"><span>{needPrompt.text}</span><button className="btn small" onClick={() => { void fixNeed(needPrompt.need); setNeedPrompt(null) }}>Allow</button><button className="btn ghost small" onClick={() => setNeedPrompt(null)}>Not now</button></div>
+        )}
         {pendingCall && (
           <div className="confirm-item">
             <span>{pendingCall.text} Say confirm.</span>
@@ -2889,7 +3029,7 @@ function timezoneOptions(current: string): string[] {
 function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
   const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
   const [displayName, setDisplayName] = useState('')
-  const [assistantName, setAssistantName] = useState('')
+  const [textSize, setTextSize] = useState(() => readSetting('myla.textSize') ?? 'normal')
   const [morning, setMorning] = useState('')
   const [quietStart, setQuietStart] = useState('')
   const [quietEnd, setQuietEnd] = useState('')
@@ -2909,9 +3049,6 @@ function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
       setError(`Could not load settings: ${loadError.message}`)
       return
     }
-    // The assistant's name is read separately, so a missing column never hides the other settings.
-    const named = await supabase.from('settings').select('assistant_name').maybeSingle()
-    if (!named.error) setAssistantName(typeof named.data?.assistant_name === 'string' ? named.data.assistant_name : '')
     if (data) {
       setTimezone(data.timezone ?? 'UTC')
       setDisplayName(typeof data.display_name === 'string' ? data.display_name : '')
@@ -2960,16 +3097,8 @@ function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
       if (saveError) {
         setError(`Could not save settings: ${saveError.message}`)
       } else {
-        const nameResult = await supabase
-          .from('settings')
-          .update({ assistant_name: assistantName.trim() || null })
-          .eq('user_id', userData.user.id)
         await load() // show what the database now holds
-        if (nameResult.error) {
-          setNotice('Saved, except the assistant name: it needs the 0005 database update first.')
-        } else {
-          setNotice('Saved.')
-        }
+        setNotice('Saved.')
         onSaved()
       }
     } finally {
@@ -2982,16 +3111,22 @@ function Settings({ email, onSaved }: { email: string; onSaved: () => void }) {
       <h2>Settings</h2>
       <form className="card settings" onSubmit={save}>
         <label>
-          Assistant's name
-          <input
-            value={assistantName}
-            maxLength={30}
-            placeholder="Myla"
-            onChange={(e) => setAssistantName(e.target.value)}
-          />
+          Text size
+          <select
+            value={textSize}
+            onChange={(e) => {
+              setTextSize(e.target.value)
+              writeSetting('myla.textSize', e.target.value)
+              document.documentElement.dataset.size = e.target.value
+            }}
+          >
+            <option value="normal">Normal</option>
+            <option value="large">Large</option>
+            <option value="xl">Extra large</option>
+          </select>
         </label>
         <label>
-          What the assistant calls you
+          What Myla calls you
           <input
             value={displayName}
             maxLength={60}
@@ -3078,40 +3213,21 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [actionsReady, setActionsReady] = useState<boolean | null>(null)
-  const [lockAllowed, setLockAllowed] = useState(false)
-  const [shotAllowed, setShotAllowed] = useState(false)
-  const [overlayAllowed, setOverlayAllowed] = useState(false)
-  const [batteryOk, setBatteryOk] = useState(false)
   const [apps, setApps] = useState<DeviceApp[]>([])
   const [musicPackage, setMusicPackage] = useState(() => readSetting('myla.musicApp') ?? '')
   const [blockedApps, setBlockedApps] = useState(() => readSetting('myla.blockedApps') ?? '')
   const [countryCode, setCountryCode] = useState(() => readSetting('myla.countryCode') ?? '234')
 
-  // Phone actions: is the phone plugin there, may Myla lock the screen, which apps exist.
+  // Is the phone plugin there, and which apps exist (for the music app list).
   const loadActions = useCallback(async () => {
     const ready = await deviceAvailable()
     setActionsReady(ready)
-    if (ready) {
-      setLockAllowed(await deviceAdminActive())
-      setShotAllowed(await deviceScreenshotsAllowed())
-      setOverlayAllowed(await deviceBackgroundAllowed())
-      setBatteryOk(await deviceBatteryExempt())
-      setApps(await deviceApps())
-    }
+    if (ready) setApps(await deviceApps())
   }, [])
 
   useEffect(() => {
     void loadActions()
   }, [loadActions, version])
-
-  // Coming back from Android's settings screens: check the permissions again.
-  useEffect(() => {
-    const onShow = () => {
-      if (document.visibilityState === 'visible') void loadActions()
-    }
-    document.addEventListener('visibilitychange', onShow)
-    return () => document.removeEventListener('visibilitychange', onShow)
-  }, [loadActions])
 
   const run = useCallback(async () => {
     try {
@@ -3154,20 +3270,6 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
     }
   }, [])
 
-  // Opens Android's screen for allowing Myla to lock the screen, and says honestly if it could not.
-  async function allowLocking() {
-    setBusy(true)
-    setNotice(null)
-    setError(null)
-    try {
-      const result = await deviceRequestAdmin()
-      if (result.opened) setNotice(result.detail)
-      else setError(result.detail)
-    } finally {
-      setBusy(false)
-    }
-  }
-
   async function act(action: () => Promise<void>, done: string) {
     setBusy(true)
     setNotice(null)
@@ -3190,22 +3292,6 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
     <section className="section">
       <h2>This phone</h2>
       <div className="card phone">
-        {status ? (
-          <div className="phone-status">
-            <span>Notifications: {label(status.notifications)}</span>
-            <span>
-              Exact timing: {label(status.exactAlarms)}
-              {status.exactAlarms === 'denied' ? ' (alerts may be late)' : ''}
-            </span>
-            <span>Alerts scheduled on this phone: {status.scheduledHere}</span>
-            <span>Morning summary: {status.summary || 'not checked yet'}</span>
-            <span>
-              Last synced: {status.syncedAt ? status.syncedAt.toLocaleTimeString([], { ...tzOpt(), hour: 'numeric', minute: '2-digit', hour12: true }) : 'not yet'}
-            </span>
-          </div>
-        ) : (
-          <p className="muted">Checking this phone…</p>
-        )}
         {status?.problem && (
           <p className="error" role="alert">
             {status.problem}
@@ -3217,134 +3303,23 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
           </p>
         )}
         {notice && <p className="muted small">{notice}</p>}
-        <div className="quick">
-          {status && status.notifications !== 'granted' && (
-            <button className="btn small" disabled={busy} onClick={() => void act(requestNotifications, 'Done. Checking again.')}>
-              Allow notifications
-            </button>
-          )}
-          {status?.exactAlarms === 'denied' && (
-            <button className="btn small" disabled={busy} onClick={() => void act(openExactAlarmSettings, 'Allow exact alarms there, then come back.')}>
-              Allow exact alarms
-            </button>
-          )}
-          <button className="btn ghost small" disabled={busy} onClick={() => void act(async () => {}, 'Synced.')}>
-            Sync now
-          </button>
-          <button
-            className="btn ghost small"
-            disabled={busy || status?.notifications !== 'granted'}
-            onClick={() => void act(scheduleTest, 'Test alert set for one minute from now. Minimise Myla and wait.')}
-          >
-            Test alert in 1 minute
-          </button>
-          <button
-            className="btn ghost small"
-            disabled={busy || status?.notifications !== 'granted'}
-            onClick={() =>
-              void act(scheduleSummaryTest, 'Summary test set for one minute from now. Minimise Myla, wait, then tap the alert.')
-            }
-          >
-            Test summary alert
-          </button>
-        </div>
-        <div className="phone-status">
-          <span>
-            Phone actions (open apps, play music, lock the screen):{' '}
-            {actionsReady === null ? 'checking' : actionsReady ? 'available' : 'not available in this version of the app'}
-          </span>
-          {actionsReady && <span>Locking the screen: {lockAllowed ? 'allowed' : 'not allowed yet'}</span>}
-          {actionsReady && <span>Screenshots: {shotAllowed ? 'allowed' : 'not allowed yet'}</span>}
-          {actionsReady && <span>Opening apps from the background: {overlayAllowed ? 'allowed' : 'not allowed yet'}</span>}
-          {actionsReady && <span>Kept running in the background: {batteryOk ? 'yes' : 'not yet'}</span>}
-        </div>
-        {actionsReady && !lockAllowed && (
-          <>
-            <div className="quick">
-              <button className="btn small" disabled={busy} onClick={() => void allowLocking()}>
-                Allow locking
-              </button>
-            </div>
-          </>
-        )}
-        {actionsReady && (
+        {(status && status.notifications !== 'granted') || status?.exactAlarms === 'denied' ? (
           <div className="quick">
-            <button
-              className="btn ghost small"
-              disabled={busy}
-              onClick={() =>
-                void act(async () => {
-                  await deviceOpenAssistantSettings()
-                }, 'Choose Myla as the digital assistant, open its settings and turn on Use text from screen.')
-              }
-            >
-              Let Myla read the screen
-            </button>
-          </div>
-        )}
-        {actionsReady && !batteryOk && (
-          <div className="quick">
-            <button
-              className="btn small"
-              disabled={busy}
-              onClick={() =>
-                void act(async () => {
-                  await deviceRequestBattery()
-                }, 'Tap Allow so Android does not stop Myla (this also keeps the screenshot permission on).')
-              }
-            >
-              Keep Myla running
-            </button>
-          </div>
-        )}
-        {actionsReady && (
-          <div className="quick">
-            {!overlayAllowed && (
-              <button
-                className="btn small"
-                disabled={busy}
-                onClick={() =>
-                  void act(async () => {
-                    await deviceOpenOverlaySettings()
-                  }, 'Turn on Display over other apps for Myla, then come back.')
-                }
-              >
-                Allow opening apps in a row
+            {status && status.notifications !== 'granted' && (
+              <button className="btn small" disabled={busy} onClick={() => void act(requestNotifications, 'Done. Checking again.')}>
+                Allow notifications
               </button>
             )}
-            <button
-              className="btn ghost small"
-              disabled={busy}
-              onClick={() =>
-                void act(async () => {
-                  await deviceOpenAppPermissions()
-                }, 'On Xiaomi, open Other permissions and allow Display pop-up windows while running in the background.')
-              }
-            >
-              Xiaomi permissions
-            </button>
-          </div>
-        )}
-        {actionsReady && !shotAllowed && (
-          <>
-            <div className="quick">
-              <button
-                className="btn small"
-                disabled={busy}
-                onClick={() =>
-                  void act(async () => {
-                    await deviceOpenAccessibility()
-                  }, 'Find Myla screenshots in the list (it may be under Installed apps or Downloaded apps), turn it on and allow it, then come back. If the switch is greyed out: App info for Myla, the three dots, Allow restricted settings.')
-                }
-              >
-                Allow screenshots
+            {status?.exactAlarms === 'denied' && (
+              <button className="btn small" disabled={busy} onClick={() => void act(openExactAlarmSettings, 'Allow exact alarms there, then come back.')}>
+                Allow exact alarms
               </button>
-            </div>
-          </>
-        )}
+            )}
+          </div>
+        ) : null}
         {actionsReady && (
-          <details className="advanced">
-            <summary className="small">Optional phone settings</summary>
+        <details className="advanced">
+            <summary className="small">Phone options</summary>
             <label className="inline">
               Music app
               <select
@@ -3388,12 +3363,38 @@ function PhoneSetup({ version, onChange }: { version: number; onChange: () => vo
           </details>
         )}
         <details className="advanced">
-          <summary className="small">Alert tips</summary>
-          <p className="muted small">
-          On Xiaomi and Redmi phones, allow autostart for Myla and set its battery option to No
-          restrictions, or alerts may arrive late. If you restart the phone, open Myla once so it can
-          schedule your reminders again.
-        </p>
+          <summary className="small">Alerts</summary>
+          {status ? (
+            <div className="phone-status">
+              <span>Notifications: {label(status.notifications)}</span>
+              <span>Exact timing: {label(status.exactAlarms)}</span>
+              <span>Alerts scheduled on this phone: {status.scheduledHere}</span>
+              <span>Morning summary: {status.summary || 'not checked yet'}</span>
+            </div>
+          ) : (
+            <p className="muted">Checking this phone…</p>
+          )}
+          <div className="quick">
+            <button className="btn ghost small" disabled={busy} onClick={() => void act(async () => {}, 'Synced.')}>
+              Sync now
+            </button>
+            <button
+              className="btn ghost small"
+              disabled={busy || status?.notifications !== 'granted'}
+              onClick={() => void act(scheduleTest, 'Test alert set for one minute from now. Minimise Myla and wait.')}
+            >
+              Test alert
+            </button>
+            <button
+              className="btn ghost small"
+              disabled={busy || status?.notifications !== 'granted'}
+              onClick={() =>
+                void act(scheduleSummaryTest, 'Summary test set for one minute from now. Minimise Myla, wait, then tap the alert.')
+              }
+            >
+              Test summary
+            </button>
+          </div>
         </details>
       </div>
     </section>

@@ -34,7 +34,7 @@ body {
   min-height: 100vh;
   color: var(--ink);
   font-family: var(--font);
-  font-size: 16px;
+  font-size: 1rem;
   line-height: 1.45;
   background: var(--bg);
 }
@@ -1251,7 +1251,7 @@ a {
 }
 
 .vs-line.assistant::before {
-  content: var(--assistant-label, 'Myla: ');
+  content: 'Myla: ';
   font-weight: 600;
 }
 
@@ -1431,4 +1431,12 @@ html.overlay-mode .section {
   border: 0;
   background: none;
   cursor: pointer;
+}
+
+html[data-size='large'] {
+  font-size: 112.5%;
+}
+
+html[data-size='xl'] {
+  font-size: 125%;
 }
