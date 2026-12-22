@@ -29,7 +29,7 @@ public class OverlayActivity extends BridgeActivity {
   }
 
   @Override
-  public void onStart() {
+  protected void onStart() {
     super.onStart();
     visible = true;
   }
@@ -37,7 +37,7 @@ public class OverlayActivity extends BridgeActivity {
   // If you leave the bar (for example Myla opened another app) close it after a while, so an
   // old bar is never left behind. The delay lets Myla finish what she is saying.
   @Override
-  public void onStop() {
+  protected void onStop() {
     super.onStop();
     visible = false;
     new Handler(Looper.getMainLooper()).postDelayed(
