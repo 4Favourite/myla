@@ -13,7 +13,10 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.RingtoneManager;
 import android.media.projection.MediaProjectionManager;
 import android.database.Cursor;
 import android.net.Uri;
@@ -820,6 +823,135 @@ public class MylaDevicePlugin extends Plugin {
       result.put("opened", true);
     } catch (Exception e) {
       result.put("opened", false);
+    }
+    call.resolve(result);
+  }
+
+  // ---- Settings pages (only these, none about payments) and "find my phone" ----
+
+  @PluginMethod
+  public void openSettingsPage(PluginCall call) {
+    String page = call.getString("page", "");
+    String action;
+    switch (page) {
+      case "wifi": action = Settings.ACTION_WIFI_SETTINGS; break;
+      case "bluetooth": action = Settings.ACTION_BLUETOOTH_SETTINGS; break;
+      case "display": action = Settings.ACTION_DISPLAY_SETTINGS; break;
+      case "sound": action = Settings.ACTION_SOUND_SETTINGS; break;
+      case "battery": action = Settings.ACTION_BATTERY_SAVER_SETTINGS; break;
+      case "storage": action = Settings.ACTION_INTERNAL_STORAGE_SETTINGS; break;
+      case "apps": action = Settings.ACTION_APPLICATION_SETTINGS; break;
+      case "notifications": action = Settings.ACTION_APP_NOTIFICATION_SETTINGS; break;
+      case "location": action = Settings.ACTION_LOCATION_SOURCE_SETTINGS; break;
+      case "developer": action = Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS; break;
+      case "accessibility": action = Settings.ACTION_ACCESSIBILITY_SETTINGS; break;
+      case "date": action = Settings.ACTION_DATE_SETTINGS; break;
+      case "language": action = Settings.ACTION_LOCALE_SETTINGS; break;
+      case "security": action = Settings.ACTION_SECURITY_SETTINGS; break;
+      case "about": action = Settings.ACTION_DEVICE_INFO_SETTINGS; break;
+      case "default_apps": action = Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS; break;
+      case "vpn": action = Settings.ACTION_VPN_SETTINGS; break;
+      case "airplane": action = Settings.ACTION_AIRPLANE_MODE_SETTINGS; break;
+      case "nfc": action = Settings.ACTION_NFC_SETTINGS; break;
+      case "network": action = Settings.ACTION_WIRELESS_SETTINGS; break;
+      case "settings": action = Settings.ACTION_SETTINGS; break;
+      default: action = null;
+    }
+    JSObject result = new JSObject();
+    if (action == null) {
+      result.put("opened", false);
+      result.put("reason", "That is not a settings page I open.");
+      call.resolve(result);
+      return;
+    }
+    try {
+      Intent intent = new Intent(action);
+      if (page.equals("notifications")) intent.putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      getContext().startActivity(intent);
+      result.put("opened", true);
+    } catch (Exception e) {
+      result.put("opened", false);
+      result.put(
+        "reason",
+        page.equals("developer")
+          ? "Developer options are not switched on yet. In About phone, tap Build number seven times first."
+          : "Android would not open that page: " + e.getMessage()
+      );
+    }
+    call.resolve(result);
+  }
+
+  private static MediaPlayer ringPlayer;
+  private static int ringSavedVolume = -1;
+  private static final Handler ringHandler = new Handler(Looper.getMainLooper());
+
+  private static void stopRinging(Context context) {
+    ringHandler.removeCallbacksAndMessages(null);
+    try {
+      if (ringPlayer != null) {
+        ringPlayer.stop();
+        ringPlayer.release();
+      }
+    } catch (Exception ignored) {
+      // already stopped
+    }
+    ringPlayer = null;
+    if (ringSavedVolume >= 0) {
+      try {
+        AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (audio != null) audio.setStreamVolume(AudioManager.STREAM_ALARM, ringSavedVolume, 0);
+      } catch (Exception ignored) {
+        // the volume stays where it is
+      }
+      ringSavedVolume = -1;
+    }
+  }
+
+  // Rings the phone loudly (alarm volume, up to a minute) so it can be found.
+  @PluginMethod
+  public void ringPhone(PluginCall call) {
+    final Context appContext = getContext().getApplicationContext();
+    String action = call.getString("action", "start");
+    JSObject result = new JSObject();
+    if (action.equals("stop")) {
+      boolean wasRinging = ringPlayer != null;
+      stopRinging(appContext);
+      result.put("done", true);
+      result.put("wasRinging", wasRinging);
+      call.resolve(result);
+      return;
+    }
+    try {
+      stopRinging(appContext);
+      AudioManager audio = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+      ringSavedVolume = audio.getStreamVolume(AudioManager.STREAM_ALARM);
+      audio.setStreamVolume(AudioManager.STREAM_ALARM, audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
+      android.net.Uri sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+      if (sound == null) sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+      MediaPlayer player = new MediaPlayer();
+      player.setAudioAttributes(
+        new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+      );
+      player.setDataSource(appContext, sound);
+      player.setLooping(true);
+      player.prepare();
+      player.start();
+      ringPlayer = player;
+      ringHandler.postDelayed(
+        new Runnable() {
+          @Override
+          public void run() {
+            stopRinging(appContext);
+          }
+        },
+        60000
+      );
+      result.put("done", true);
+    } catch (Exception e) {
+      stopRinging(appContext);
+      result.put("done", false);
+      result.put("reason", "Android would not ring the phone: " + e.getMessage());
     }
     call.resolve(result);
   }

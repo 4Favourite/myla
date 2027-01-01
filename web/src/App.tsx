@@ -13,6 +13,7 @@ import {
   deviceNotificationsAllowed,
   deviceOpenWhatsApp,
   deviceReadNotifications,
+  deviceStopRinging,
   deviceWhatsAppCall,
   fixNeed,
   devicePlaceCall,
@@ -26,6 +27,7 @@ import {
   nativeVoices,
   onScreenshotDone,
   resolveContact,
+  SETTINGS_LABELS,
   openExactAlarmSettings,
   requestNotifications,
   runDeviceAction,
@@ -40,7 +42,7 @@ import type { DeviceApp, NativeVoice, Need, PhoneStatus } from './native'
 import './App.css'
 
 // Shown at the bottom of the page so you can tell which version you are looking at.
-const WEB_VERSION = '9p'
+const WEB_VERSION = '9q'
 
 // "Name <person@site.com>" becomes "person@site.com"
 function addressOf(from: string): string {
@@ -1145,6 +1147,7 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
   const phoneBusyRef = useRef(false)
   const startsRef = useRef<number[]>([])
   const [pendingCall, setPendingCall] = useState<{ text: string } | null>(null)
+  const [ringing, setRinging] = useState(false)
   // A switch Android needs turned on, asked for only at the moment it is needed.
   const [needPrompt, setNeedPrompt] = useState<{ need: Need; text: string } | null>(null)
   const pendingCallRef = useRef<{ resolve: (ok: boolean) => void; revise?: (text: string) => void } | null>(null)
@@ -1832,6 +1835,14 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     })
   }
 
+  // Opens one settings page, after the user says or taps confirm.
+  async function handleSettings(args: Record<string, unknown>): Promise<{ ok: boolean; detail: string }> {
+    const page = String(args.page ?? '')
+    const yes = await askLocalConfirm(`Open the ${SETTINGS_LABELS[page] ?? 'phone'} settings?`)
+    if (!yes) return { ok: false, detail: 'Cancelled.' }
+    return await runDeviceAction('open_settings', { page }, '')
+  }
+
   // Counts or reads out unread message notifications. The text is read by the phone itself and is
   // never sent to the AI or the server; only a plain "checked" goes back to the activity log.
   async function handleMessages(args: Record<string, unknown>): Promise<{ ok: boolean; detail: string; need?: Need }> {
@@ -2001,11 +2012,14 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
           ? await handleCall(request.args)
           : request.action === 'check_messages'
             ? await handleMessages(request.args)
+            : request.action === 'open_settings'
+              ? await handleSettings(request.args)
           : request.action === 'whatsapp_message'
             ? await handleWhatsApp(String(request.args.who ?? ''), String(request.args.message ?? ''))
             : await runDeviceAction(request.action, request.args, musicPackage)
       phoneActions.push({ label: 'On your phone', status: outcome.ok ? 'succeeded' : 'failed', summary: outcome.detail })
       if (!outcome.ok) failures.push(outcome.detail)
+      if (request.action === 'ring_phone') setRinging(outcome.ok && request.args.action !== 'stop')
       if (!outcome.ok && outcome.need) setNeedPrompt({ need: outcome.need, text: needText(outcome.need) })
       await supabase.functions.invoke('chat', {
         body: {
@@ -2122,9 +2136,12 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
     <>
       <div className="vs-backdrop vs-clear" onClick={closeVoiceMode} />
       <div className={`pill-wrap phase-${phase}`}>
-        {(phase === 'thinking' || phase === 'speaking' || (phase === 'listening' && heard) || error || pendingCall || needPrompt) && (
+        {(phase === 'thinking' || phase === 'speaking' || (phase === 'listening' && heard) || error || pendingCall || needPrompt || ringing) && (
           <div className="pill-caption">
-            {error ? error : pendingCall || needPrompt ? '' : caption}
+            {error ? error : pendingCall || needPrompt || ringing ? '' : caption}
+            {ringing && (
+              <div className="vs-confirm-item"><span>The phone is ringing.</span><button className="vs-chip" onClick={() => { void deviceStopRinging(); setRinging(false) }}>Stop</button></div>
+            )}
             {needPrompt && (
               <div className="vs-confirm-item"><span>{needPrompt.text}</span><button className="vs-chip" onClick={() => { void fixNeed(needPrompt.need); setNeedPrompt(null) }}>Allow</button><button className="vs-chip" onClick={() => setNeedPrompt(null)}>Not now</button></div>
             )}
@@ -2213,6 +2230,11 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
       </button>
 
       <p className="vs-caption">{caption}</p>
+      {ringing && (
+        <div className="vs-confirm">
+          <div className="vs-confirm-item"><span>The phone is ringing.</span><button className="vs-chip" onClick={() => { void deviceStopRinging(); setRinging(false) }}>Stop</button></div>
+        </div>
+      )}
       {needPrompt && (
         <div className="vs-confirm">
           <div className="vs-confirm-item"><span>{needPrompt.text}</span><button className="vs-chip" onClick={() => { void fixNeed(needPrompt.need); setNeedPrompt(null) }}>Allow</button><button className="vs-chip" onClick={() => setNeedPrompt(null)}>Not now</button></div>
@@ -2316,6 +2338,9 @@ function Chat({ onActivity, overlayMode = false }: { onActivity: () => void; ove
         </span>
       </div>
       <div className="card chat">
+        {ringing && (
+          <div className="confirm-item"><span>The phone is ringing.</span><button className="btn small" onClick={() => { void deviceStopRinging(); setRinging(false) }}>Stop</button></div>
+        )}
         {needPrompt && (
           <div className="confirm-item"><span>{needPrompt.text}</span><button className="btn small" onClick={() => { void fixNeed(needPrompt.need); setNeedPrompt(null) }}>Allow</button><button className="btn ghost small" onClick={() => setNeedPrompt(null)}>Not now</button></div>
         )}

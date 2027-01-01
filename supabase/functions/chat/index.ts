@@ -26,7 +26,7 @@ const corsHeaders = {
 const MAX_TOOL_ROUNDS = 3
 
 // Shown in the dashboard so you can see which version of this function is running.
-const FUNCTION_VERSION = '9p'
+const FUNCTION_VERSION = '9q'
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -1680,6 +1680,64 @@ const readPage: Tool = {
   },
 }
 
+// ---- Settings pages and "find my phone" (build-queue request #5)
+const SETTINGS_PAGES = [
+  'wifi', 'bluetooth', 'display', 'sound', 'battery', 'storage', 'apps', 'notifications', 'location',
+  'developer', 'accessibility', 'date', 'language', 'security', 'about', 'default_apps', 'vpn',
+  'airplane', 'nfc', 'network', 'settings',
+]
+
+const openSettings: Tool = {
+  name: 'open_settings',
+  label: 'Asked the phone to open a settings page',
+  doneLabel: 'Asked the phone to open a settings page',
+  tier: 3,
+  confirm: false,
+  executor: 'device',
+  description:
+    'Open one named page of the phone settings (for example developer, wifi, bluetooth, battery). Only the listed pages: never payment or wallet pages. The phone asks the user to say confirm first. Works only in the Android app; the phone reports the result later.',
+  parameters: {
+    type: 'object',
+    properties: { page: { type: 'string', enum: SETTINGS_PAGES } },
+    required: ['page'],
+  },
+  run: async (args, ctx) => {
+    needsPhone(ctx)
+    const page = String(args.page ?? '')
+    if (!SETTINGS_PAGES.includes(page)) throw new Error('That settings page is not one I open.')
+    return {
+      summary: `Asked the phone to open the ${page} settings`,
+      data: { requested: true, note: 'The phone asks the user to confirm first. Its result is not known yet.' },
+      device: { action: 'open_settings', args: { page } },
+    }
+  },
+}
+
+const ringPhone: Tool = {
+  name: 'ring_phone',
+  label: 'Asked the phone to ring',
+  doneLabel: 'Asked the phone to ring',
+  tier: 3,
+  confirm: false,
+  executor: 'device',
+  description:
+    'Make the phone ring loudly so the user can find it (action start), or stop it (action stop). It rings for at most a minute. It works only on the phone where the Myla app is running, so it cannot find a phone from another device. The phone reports the result later.',
+  parameters: {
+    type: 'object',
+    properties: { action: { type: 'string', enum: ['start', 'stop'] } },
+    required: ['action'],
+  },
+  run: async (args, ctx) => {
+    needsPhone(ctx)
+    const action = args.action === 'stop' ? 'stop' : 'start'
+    return {
+      summary: `Asked the phone to ${action === 'stop' ? 'stop ringing' : 'ring'}`,
+      data: { requested: true, note: 'The result is not known yet.' },
+      device: { action: 'ring_phone', args: { action } },
+    }
+  },
+}
+
 const tools: Tool[] = [
   listTasks,
   addTask,
@@ -1714,6 +1772,8 @@ const tools: Tool[] = [
   airplaneMode,
   checkMessages,
   readPage,
+  openSettings,
+  ringPhone,
 ]
 const toolByName = new Map(tools.map((t) => [t.name, t]))
 
@@ -1766,7 +1826,7 @@ Phone actions (Android app only): open_app, play_music, lock_phone, take_screens
 
 Thinking: when asked for ideas, advice or analysis, give a few distinct options with trade-offs and risks, say your assumptions, and ask one question if something key is missing; use read_page to read a source when snippets are not enough.
 
-Messages and phone extras: check_messages reads message notifications on the phone itself (never banking or code messages), so reply with one short line and never guess what they say. set_alarm and set_timer use the Clock app; set_volume and flashlight act on the phone; airplane_mode only opens its settings.
+Messages and phone extras: check_messages reads message notifications on the phone itself (never banking or code messages), so reply with one short line and never guess what they say. set_alarm and set_timer use the Clock app; set_volume and flashlight act on the phone; airplane_mode only opens its settings. open_settings opens one named settings page after the phone asks the user to say confirm. ring_phone rings the phone loudly (find my phone) but only the phone the app is on.
 
 New abilities: you cannot change your own code. For a feature request, check list_feature_requests, then call request_feature and say it is in the build queue (never that it is built).
 
@@ -1803,8 +1863,8 @@ const TOOL_GROUPS: Record<string, { names: string[]; words: RegExp }> = {
     words: /e-?mail|inbox|gmail|unread|invoice|look out for|watch for|newsletter|message from|attention/i,
   },
   phone: {
-    names: ['open_app', 'play_music', 'lock_phone', 'take_screenshot', 'make_call', 'whatsapp_message', 'screen_record', 'camera_video', 'set_alarm', 'set_timer', 'set_volume', 'flashlight', 'airplane_mode', 'check_messages'],
-    words: /\b(open|launch|start|play|song|music|lock|screenshot|screen ?shot|capture|spotify|whatsapp|youtube|camera|calculator|clock|settings|app|apps|call|phone|dial|ring|text|message|chat|send|record|recording|video|film|sim|alarm|timer|volume|louder|quieter|mute|flashlight|torch|airplane|flight|unread|notification|notifications|wake)\b/i,
+    names: ['open_app', 'play_music', 'lock_phone', 'take_screenshot', 'make_call', 'whatsapp_message', 'screen_record', 'camera_video', 'set_alarm', 'set_timer', 'set_volume', 'flashlight', 'airplane_mode', 'check_messages', 'open_settings', 'ring_phone'],
+    words: /\b(open|launch|start|play|song|music|lock|screenshot|screen ?shot|capture|spotify|whatsapp|youtube|camera|calculator|clock|settings|app|apps|call|phone|dial|ring|text|message|chat|send|record|recording|video|film|sim|alarm|timer|volume|louder|quieter|mute|flashlight|torch|airplane|flight|unread|notification|notifications|wake|find|ringing|wifi|bluetooth|developer|brightness|location|storage|vpn)\b/i,
   },
   research: {
     names: ['read_page'],

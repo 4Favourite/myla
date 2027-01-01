@@ -522,6 +522,8 @@ interface MylaDevicePlugin {
   placeCall(options: { number: string; sim?: number; speaker?: boolean }): Promise<{ started: boolean; reason?: string; note?: string }>
   openWhatsAppChat(options: { number: string; text: string }): Promise<{ opened: boolean; reason?: string }>
   openAssistantSettings(): Promise<{ opened: boolean }>
+  openSettingsPage(options: { page: string }): Promise<{ opened: boolean; reason?: string }>
+  ringPhone(options: { action: string }): Promise<{ done: boolean; wasRinging?: boolean; reason?: string }>
   setAlarm(options: { hour: number; minute: number; label: string; days: string[] }): Promise<{ started: boolean; reason?: string }>
   setTimer(options: { seconds: number; label: string }): Promise<{ started: boolean; reason?: string }>
   setVolume(options: { stream: string; level: number; change: string }): Promise<{ done: boolean; percent?: number; reason?: string }>
@@ -702,6 +704,39 @@ export async function deviceWhatsAppCall(name: string, video: boolean): Promise<
     return await MylaDevice.whatsappCall({ name, video })
   } catch (caught) {
     return { opened: false, reason: caught instanceof Error ? caught.message : 'Could not start the WhatsApp call.' }
+  }
+}
+
+// What each settings page is called when Myla asks you to confirm opening it.
+export const SETTINGS_LABELS: Record<string, string> = {
+  wifi: 'Wi-Fi',
+  bluetooth: 'Bluetooth',
+  display: 'Display',
+  sound: 'Sound',
+  battery: 'Battery',
+  storage: 'Storage',
+  apps: 'Apps',
+  notifications: 'Notifications',
+  location: 'Location',
+  developer: 'Developer options',
+  accessibility: 'Accessibility',
+  date: 'Date and time',
+  language: 'Language',
+  security: 'Security',
+  about: 'About phone',
+  default_apps: 'Default apps',
+  vpn: 'VPN',
+  airplane: 'Airplane mode',
+  nfc: 'NFC',
+  network: 'Network',
+  settings: 'Phone',
+}
+
+export async function deviceStopRinging(): Promise<void> {
+  try {
+    await MylaDevice.ringPhone({ action: 'stop' })
+  } catch {
+    // not ringing
   }
 }
 
@@ -893,6 +928,21 @@ export async function runDeviceAction(
           'Android saves them to your gallery, and I will tell you if one fails.' +
           (result.skipped ? ` Skipped: ${result.skipped}.` : ''),
       }
+    }
+    if (action === 'open_settings') {
+      const page = String(args.page ?? '')
+      const result = await MylaDevice.openSettingsPage({ page })
+      return result.opened
+        ? { ok: true, detail: `Opened the ${SETTINGS_LABELS[page] ?? page} settings.` }
+        : { ok: false, detail: result.reason ?? 'Could not open that page.' }
+    }
+    if (action === 'ring_phone') {
+      const stopping = args.action === 'stop'
+      const result = await MylaDevice.ringPhone({ action: stopping ? 'stop' : 'start' })
+      if (!result.done) return { ok: false, detail: result.reason ?? 'Could not ring the phone.' }
+      return stopping
+        ? { ok: true, detail: 'The phone stopped ringing.' }
+        : { ok: true, detail: 'The phone is ringing. Tap Stop in Myla, or ask me to stop. It stops by itself after a minute.' }
     }
     if (action === 'set_alarm') {
       const at = new Date(String(args.at ?? ''))
